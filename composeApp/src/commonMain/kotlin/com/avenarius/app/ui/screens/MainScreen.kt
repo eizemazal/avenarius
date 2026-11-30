@@ -1,5 +1,6 @@
 package com.avenarius.app.ui.screens
 
+import com.avenarius.app.ui.glass
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -368,6 +369,7 @@ internal fun MainScreen(
         )
     }
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             if (state.tab == Tab.CHATS && searchActive) {
                 val focusRequester = remember { FocusRequester() }
@@ -420,7 +422,7 @@ internal fun MainScreen(
             }
         },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(containerColor = Color.Transparent, modifier = Modifier.glass(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))) {
                 NavigationBarItem(
                     selected = state.tab == Tab.CHATS,
                     onClick = { vm.selectTab(Tab.CHATS) },
@@ -981,6 +983,18 @@ private fun SettingsTab(
                     checked = privacy.showReadMarks,
                     onClick = { onUpdatePrivacy(privacy.copy(showReadMarks = !privacy.showReadMarks)) },
                 )
+            val ghostState = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(com.avenarius.app.net.GhostMode.enabled) }
+            SettingsRow(
+                AppIcons.HideOnline,
+                tile(-90f),
+                "Призрак",
+                "Не отправлять «печатает» и прочтение",
+                checked = ghostState.value,
+                onClick = {
+                    ghostState.value = !ghostState.value
+                    com.avenarius.app.net.GhostMode.enabled = ghostState.value
+                },
+            )
             }
         }
 

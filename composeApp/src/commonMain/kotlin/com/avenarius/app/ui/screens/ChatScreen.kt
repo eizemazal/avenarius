@@ -1,5 +1,6 @@
 package com.avenarius.app.ui.screens
 
+import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -1001,15 +1002,15 @@ private fun MessageRow(
             val bg =
                 when {
                     bareVideoNote -> Color.Transparent
-                    isMine -> MaterialTheme.colorScheme.primaryContainer
-                    else -> incomingBubbleColor()
+                    isMine -> MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
+                    else -> incomingBubbleColor().copy(alpha = 0.6f)
                 }
             // Without a bubble behind it, the footer sits on the chat background, so it
             // can't use the on-bubble colour.
             val fg =
                 when {
                     bareVideoNote -> MaterialTheme.colorScheme.onSurfaceVariant
-                    isMine -> MaterialTheme.colorScheme.onPrimaryContainer
+                    isMine -> MaterialTheme.colorScheme.onPrimary
                     else -> MaterialTheme.colorScheme.onSurface
                 }
             // Messages in a run hug each other: the sender-side corners are tight, the first
@@ -1023,11 +1024,19 @@ private fun MessageRow(
                     RoundedCornerShape(topStart = if (startsRun) big else tight, topEnd = big, bottomEnd = big, bottomStart = tight)
                 }
             Column(horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
+                if (msg.deletedByPeer) {
+                    androidx.compose.material3.Text(
+                        "удалено собеседником",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Box(
                     Modifier
                         .widthIn(max = maxWidth)
                         .then(if (bareVideoNote) Modifier else Modifier.shadow(0.5.dp, bubbleShape))
                         .clip(bubbleShape)
+                        .then(if (msg.deletedByPeer) Modifier.alpha(0.5f) else Modifier)
                         .background(bg)
                         .clickable(onClick = onClick)
                         .padding(

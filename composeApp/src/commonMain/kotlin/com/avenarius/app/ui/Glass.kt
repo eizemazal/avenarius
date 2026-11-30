@@ -2,42 +2,49 @@ package com.avenarius.app.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
 
-/** Фон: тёмный градиент с размытыми цветными пятнами. Оборачивает корневой экран. */
+/** Soft gradient backdrop with two accent glows; screens draw glass on top of it. */
 @Composable
-fun GlassBackground(content: @Composable BoxScope.() -> Unit) {
-    Box(Modifier.fillMaxSize().background(Color(0xFF0B1020))) {
-        Box(Modifier.size(320.dp).offset((-80).dp, (-60).dp).blur(90.dp)
-            .background(Color(0xFF3B82F6).copy(alpha = 0.55f), RoundedCornerShape(50)))
-        Box(Modifier.size(280.dp).align(androidx.compose.ui.Alignment.CenterEnd).offset(90.dp, 120.dp).blur(90.dp)
-            .background(Color(0xFFA855F7).copy(alpha = 0.45f), RoundedCornerShape(50)))
-        Box(Modifier.size(300.dp).align(androidx.compose.ui.Alignment.BottomStart).offset((-70).dp, 60.dp).blur(100.dp)
-            .background(Color(0xFF22D3EE).copy(alpha = 0.35f), RoundedCornerShape(50)))
-        content()
+fun GlassBackground(modifier: Modifier = Modifier) {
+    val base = MaterialTheme.colorScheme.background
+    val a = MaterialTheme.colorScheme.primary
+    val b = MaterialTheme.colorScheme.tertiary
+    Box(modifier.fillMaxSize().background(base)) {
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.radialGradient(
+                    colors = listOf(a.copy(alpha = 0.35f), Color.Transparent),
+                    center = Offset(200f, 300f),
+                    radius = 900f,
+                ),
+            ),
+        )
+        Box(
+            Modifier.fillMaxSize().background(
+                Brush.radialGradient(
+                    colors = listOf(b.copy(alpha = 0.28f), Color.Transparent),
+                    center = Offset(900f, 1800f),
+                    radius = 1100f,
+                ),
+            ),
+        )
     }
 }
 
-/** Стеклянная панель: полупрозрачная заливка + светящаяся рамка. */
-fun Modifier.glass(radius: Int = 24): Modifier = this
-    .clip(RoundedCornerShape(radius.dp))
-    .background(
-        Brush.linearGradient(
-            listOf(Color.White.copy(alpha = 0.16f), Color.White.copy(alpha = 0.05f)),
-            start = Offset(0f, 0f), end = Offset(600f, 900f),
-        ),
-    )
-    .border(
-        1.dp,
-        Brush.linearGradient(listOf(Color.White.copy(alpha = 0.5f), Color.White.copy(alpha = 0.08f))),
-        RoundedCornerShape(radius.dp),
-    )
+/** Translucent "glass" panel: faint fill plus a thin light edge. */
+fun Modifier.glass(shape: Shape = RoundedCornerShape(20.dp)): Modifier = this
+    .clip(shape)
+    .background(Color.White.copy(alpha = 0.08f))
+    .border(1.dp, Color.White.copy(alpha = 0.18f), shape)

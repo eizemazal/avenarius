@@ -102,6 +102,9 @@ fun App(viewModel: AppViewModel) {
             }
 
             Box(Modifier.fillMaxSize()) {
+                GlassBackground()
+                val splashVisible = androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(true) }
+                if (splashVisible.value) AttributionSplash(onDone = { splashVisible.value = false })
                 Column(Modifier.fillMaxSize()) {
                     // Thin "reconnecting" strip while we transparently re-establish the
                     // connection — shown over the chat list / open chat, never a bounce.

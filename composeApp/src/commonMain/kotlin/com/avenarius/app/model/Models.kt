@@ -267,4 +267,6 @@ data class Message(
      */
     @Transient
     val pending: List<PendingAttach> = emptyList(),
+    /** The other party deleted this message; we keep it locally. */
+    val deletedByPeer: Boolean = false,
 )

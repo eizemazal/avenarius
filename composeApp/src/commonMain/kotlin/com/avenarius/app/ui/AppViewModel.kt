@@ -1070,7 +1070,7 @@ class AppViewModel(
                     if (s.currentChat?.id != d.chatId) {
                         s
                     } else {
-                        s.copy(messages = s.messages.filterNot { it.id != null && it.id in d.messageIds })
+                        s.copy(messages = s.messages.map { if (it.id != null && it.id in d.messageIds) it.copy(deletedByPeer = true) else it })
                     }
                 }
             }
