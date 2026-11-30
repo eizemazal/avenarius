@@ -1217,6 +1217,7 @@ class MaxClient : MaxApi {
     }
 
     override suspend fun sendTyping(chatId: Long) {
+        if (GhostMode.enabled) return
         // Fire-and-forget like the official client; a reply, if any, is just ignored.
         runCatching { transport.notify(OP_MSG_TYPING, buildJsonObject { put("chatId", chatId) }) }
     }
