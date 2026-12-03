@@ -147,7 +147,7 @@ fun Screen.isSignedIn(): Boolean =
     }
 
 /** Bottom-navigation tabs on the main (CHATS) screen. */
-enum class Tab { CHATS, CONTACTS, SETTINGS }
+enum class Tab { CHATS, CALLS, CONTACTS, SETTINGS }
 
 /** Steps of restoring a forgotten login password at sign-in, as in the official client. */
 enum class RestoreStep { EMAIL_CODE, NEW_PASSWORD, HINT }
@@ -840,6 +840,13 @@ class AppViewModel(
     private var draftFlushJob: Job? = null
 
     init {
+        // Own profile link for the "my QR code" screen: refetched whenever the account changes.
+        viewModelScope.launch {
+            _state.map { it.account?.userId }.distinctUntilChanged().collect { id ->
+                OwnProfile.link =
+                    if (id == null) null else runCatching { client.fetchUser(id) }.getOrNull()?.link?.takeIf { it.isNotBlank() }?.let { maxProfileUrl(it) }
+            }
+        }
         // Mirror the call session's state into AppState for the call UI.
         viewModelScope.launch {
             callSession.state.collect { call ->

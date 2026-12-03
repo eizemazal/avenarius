@@ -54,6 +54,9 @@ class Prefs(
         set(value) = storage.putString(KEY_USER_ID, value?.toString())
 
     init {
+        com.avenarius.app.ui.CallHistory.attach(storage)
+        com.avenarius.app.ui.AppLock.attach(storage)
+        com.avenarius.app.ui.GlassPrefs.attach(storage)
         com.avenarius.app.net.GhostMode.enabled = storage.getString(KEY_GHOST) != "0"
         com.avenarius.app.net.GhostMode.onChange = { on ->
             storage.putString(KEY_GHOST, if (on) "1" else "0")

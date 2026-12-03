@@ -130,6 +130,7 @@ import com.avenarius.app.ui.lastSeenText
 import com.avenarius.app.ui.nowMillis
 import com.avenarius.app.ui.rememberCameraPhotoLauncher
 import com.avenarius.app.ui.rememberCameraVideoLauncher
+import com.avenarius.app.ui.rememberVideoNoteLauncher
 import com.avenarius.app.ui.rememberFilePickLauncher
 import com.avenarius.app.ui.rememberPhotoPickLauncher
 import com.avenarius.app.ui.rememberVoiceRecorder
@@ -234,7 +235,7 @@ internal fun ChatScreen(
     val pickFromGallery = rememberPhotoPickLauncher { pending = pending + it }
     val takePhoto = rememberCameraPhotoLauncher { pending = pending + it }
     val takeVideo = rememberCameraVideoLauncher { pending = pending + it }
-    val recordVideoNote = rememberCameraVideoLauncher { onSendVideoNote(it) }
+    val recordVideoNote = rememberVideoNoteLauncher { onSendVideoNote(it) }
     val pickFile = rememberFilePickLauncher { pending = pending + it }
     var attachMenu by remember { mutableStateOf(false) }
     // Voice recording: tap the mic to start, then send or discard. Deliberately not

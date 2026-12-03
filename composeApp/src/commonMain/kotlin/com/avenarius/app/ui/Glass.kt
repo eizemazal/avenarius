@@ -21,6 +21,10 @@ fun GlassBackground(modifier: Modifier = Modifier) {
     val base = MaterialTheme.colorScheme.background
     val a = MaterialTheme.colorScheme.primary
     val b = MaterialTheme.colorScheme.tertiary
+    if (base == Color.Black) {
+        Box(modifier.fillMaxSize().background(base))
+        return
+    }
     Box(modifier.fillMaxSize().background(base)) {
         Box(
             Modifier.fillMaxSize().background(

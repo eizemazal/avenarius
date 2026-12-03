@@ -17,6 +17,9 @@ actual fun rememberCameraPhotoLauncher(onPicked: (PickedMedia) -> Unit): () -> U
 actual fun rememberCameraVideoLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit = {}
 
 @Composable
+actual fun rememberVideoNoteLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit = {}
+
+@Composable
 actual fun rememberFilePickLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit = {}
 
 @Composable
