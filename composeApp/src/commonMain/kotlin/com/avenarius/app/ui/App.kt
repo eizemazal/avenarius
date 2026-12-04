@@ -239,6 +239,7 @@ fun App(viewModel: AppViewModel) {
                                     onToggleMute = viewModel::toggleMuteCurrentChat,
                                     onDraftChange = viewModel::setDraft,
                                     onSend = viewModel::sendMessage,
+                                    onSendLater = viewModel::sendMessageLater,
                                     onSendMedia = viewModel::sendMedia,
                                     onStagedConsumed = viewModel::consumeStagedMedia,
                                     onMediaClick = viewModel::openMedia,

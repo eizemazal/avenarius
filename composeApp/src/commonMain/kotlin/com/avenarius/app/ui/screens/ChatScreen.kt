@@ -1,4 +1,9 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.avenarius.app.ui.screens
+
+import com.avenarius.app.ui.delayUntilTomorrowNine
+import androidx.compose.foundation.combinedClickable
 
 import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.core.Animatable
@@ -173,6 +178,7 @@ internal fun ChatScreen(
     onToggleMute: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSend: (String) -> Unit,
+    onSendLater: (String, Long) -> Unit = { _, _ -> },
     onSendMedia: (List<PickedMedia>, String) -> Unit,
     onStagedConsumed: () -> Unit,
     onMediaClick: (MediaAttach, String?) -> Unit,
@@ -588,6 +594,7 @@ internal fun ChatScreen(
                                 )
                             }
                         }
+                        var showSchedule by remember { mutableStateOf(false) }
                         Box(
                             Modifier
                                 .size(if (voiceRecordingSupported && !recording && !canSend) 0.dp else 40.dp)
@@ -600,11 +607,11 @@ internal fun ChatScreen(
                                     },
                                 ).then(
                                     if (canSend) {
-                                        Modifier.clickable {
+                                        Modifier.combinedClickable(onLongClick = { showSchedule = true }) {
                                             if (recording) {
                                                 // Hands the take to onRecorded, which sends it.
                                                 recorder.stop()
-                                                return@clickable
+                                                return@combinedClickable
                                             }
                                             val target = editing
                                             when {
@@ -632,6 +639,35 @@ internal fun ChatScreen(
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
+                            DropdownMenu(expanded = showSchedule, onDismissRequest = { showSchedule = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Через 15 минут") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, 15 * 60_000L)
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Через 1 час") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, 60 * 60_000L)
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Завтра в 9:00") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, delayUntilTomorrowNine())
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                            }
                             if (sendingAttachment) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),

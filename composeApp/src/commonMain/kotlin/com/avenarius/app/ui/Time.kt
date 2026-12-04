@@ -45,3 +45,18 @@ expect fun sameDay(
     a: Long,
     b: Long,
 ): Boolean
+
+/**
+ * Миллисекунд от сейчас до завтрашних 09:00 по местному времени.
+ * Локальные часы берутся из [formatClock], поэтому отдельный доступ к часовому
+ * поясу не нужен; второй проход поправляет сдвиг в день перехода на летнее время.
+ */
+fun delayUntilTomorrowNine(): Long {
+    val now = nowMillis()
+    val (h, m) = formatClock(now).split(":").map { it.toInt() }
+    val sinceMidnight = (h * 60L + m) * 60_000L + now % 60_000L
+    var target = now - sinceMidnight + 33 * 3_600_000L
+    val (th, tm) = formatClock(target).split(":").map { it.toInt() }
+    target += (9 * 60 - (th * 60 + tm)) * 60_000L
+    return (target - now).coerceAtLeast(60_000L)
+}

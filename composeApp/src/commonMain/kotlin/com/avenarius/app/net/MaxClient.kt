@@ -2856,6 +2856,7 @@ class MaxClient : MaxApi {
         messageId: String,
         mark: Long,
     ) {
+        if (GhostMode.enabled) return
         // The server expects messageId as a NUMBER; sending it as a string makes
         // the server reply with an error AND drop the connection.
         val mid = messageId.toLongOrNull() ?: return
