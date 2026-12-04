@@ -6,6 +6,7 @@ import com.avenarius.app.resources.Res
 import com.avenarius.app.resources.arrow_back
 import com.avenarius.app.resources.arrow_downward
 import com.avenarius.app.resources.attach_file
+import com.avenarius.app.resources.backspace
 import com.avenarius.app.resources.call
 import com.avenarius.app.resources.call_end
 import com.avenarius.app.resources.cameraswitch
@@ -24,6 +25,7 @@ import com.avenarius.app.resources.forward
 import com.avenarius.app.resources.group
 import com.avenarius.app.resources.group_filled
 import com.avenarius.app.resources.info
+import com.avenarius.app.resources.keyboard
 import com.avenarius.app.resources.lock
 import com.avenarius.app.resources.logout
 import com.avenarius.app.resources.mic
@@ -40,6 +42,7 @@ import com.avenarius.app.resources.refresh
 import com.avenarius.app.resources.reply
 import com.avenarius.app.resources.search
 import com.avenarius.app.resources.send
+import com.avenarius.app.resources.sentiment_satisfied
 import com.avenarius.app.resources.settings
 import com.avenarius.app.resources.settings_filled
 import com.avenarius.app.resources.video_chat
@@ -71,6 +74,9 @@ object AppIcons {
     /** Stop playing a voice message. */
     val Pause: Painter @Composable get() = painterResource(Res.drawable.pause)
     val Attach: Painter @Composable get() = painterResource(Res.drawable.attach_file)
+    val Emoji: Painter @Composable get() = painterResource(Res.drawable.sentiment_satisfied)
+    val Keyboard: Painter @Composable get() = painterResource(Res.drawable.keyboard)
+    val Backspace: Painter @Composable get() = painterResource(Res.drawable.backspace)
 
     /** Record a voice message. */
     val Mic: Painter @Composable get() = painterResource(Res.drawable.mic)

@@ -7,6 +7,10 @@ import com.avenarius.app.data.RatePrompt
 import com.avenarius.app.net.CallSession
 import com.avenarius.app.net.MaxClient
 import com.avenarius.app.ui.clearMediaTempFiles
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * App-scoped singletons shared by the UI (MainActivity/AppViewModel) and the
@@ -59,14 +63,15 @@ data class ChatBrief(
 )
 
 class AvenariusApp : Application() {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun onCreate() {
         super.onCreate()
         Session.init(this)
         rememberCrashes()
         // Copies of shared-in content and camera captures live in the cache dir.
-        // Nothing can be staged for sending this early, so anything still there is
-        // left over from a previous run.
-        clearMediaTempFiles(this)
+        // Run off the main thread so cold startup never blocks on directory I/O.
+        appScope.launch { clearMediaTempFiles(this@AvenariusApp) }
     }
 
     /**

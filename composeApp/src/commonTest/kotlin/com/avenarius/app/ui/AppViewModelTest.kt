@@ -628,6 +628,7 @@ class AppViewModelTest {
     @AfterTest
     fun tearDown() = Dispatchers.resetMain()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private fun viewModel() =
         AppViewModel(
             prefs,
@@ -636,6 +637,7 @@ class AppViewModelTest {
             // test dispatcher never advances.
             voiceSendRetryDelayMs = 0,
             voicePlayer = player,
+            ioDispatcher = UnconfinedTestDispatcher(),
         )
 
     /** Logs in (token preset) and returns a ViewModel already on the CHATS screen. */

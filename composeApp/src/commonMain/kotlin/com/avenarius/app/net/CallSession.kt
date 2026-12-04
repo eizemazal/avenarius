@@ -6,6 +6,7 @@ import com.avenarius.app.model.CallMediaState
 import com.avenarius.app.model.CallSetup
 import com.avenarius.app.model.CallState
 import com.avenarius.app.model.CallStatus
+import com.avenarius.app.model.IceServer
 import com.avenarius.app.model.IncomingCall
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -37,6 +38,11 @@ class CallSession(
     private val api: MaxApi,
     private val nowMs: () -> Long,
     private val httpFactory: () -> HttpClient = ::createHttpClient,
+    private val engineFactory: (List<IceServer>, Boolean) -> CallEngine = ::createCallEngine,
+    private val signalingFactory: (CallSetup, String) -> CallSignalingClient = { s, tgt ->
+        CallSignaling(s, tgt, httpFactory())
+    },
+    private val ringTimeoutMs: Long = RING_TIMEOUT_MS,
 ) {
     // Swallow stray failures: an uncaught exception in a plain scope goes to the
     // thread's default handler and, on Android, kills the process mid-call.
@@ -52,7 +58,7 @@ class CallSession(
     var engine: CallEngine? = null
         private set
 
-    private var signaling: CallSignaling? = null
+    private var signaling: CallSignalingClient? = null
     private var setup: CallSetup? = null
 
     /** SFU participant id of the remote peer, learned from the first signaling message. */
@@ -67,7 +73,7 @@ class CallSession(
      */
     private suspend fun maybeSendOffer(
         eng: CallEngine,
-        sig: CallSignaling,
+        sig: CallSignalingClient,
     ) {
         if (offerSent || remoteParticipantId == 0L) return
         offerSent = true
@@ -150,7 +156,7 @@ class CallSession(
         ringTimeoutJob?.cancel()
         ringTimeoutJob =
             scope.launch {
-                delay(RING_TIMEOUT_MS)
+                delay(ringTimeoutMs)
                 if (_state.value?.status == CallStatus.RINGING) end("Пропущенный звонок")
             }
     }
@@ -206,9 +212,9 @@ class CallSession(
     ) {
         setup = s
         _state.update { it?.copy(conversationId = s.conversationId, status = CallStatus.CONNECTING) }
-        val eng = createCallEngine(s.iceServers, isVideo)
+        val eng = engineFactory(s.iceServers, isVideo)
         engine = eng
-        val sig = CallSignaling(s, tgt, httpFactory())
+        val sig = signalingFactory(s, tgt)
         signaling = sig
         val job = SupervisorJob(scope.coroutineContext[Job])
         callJob = job

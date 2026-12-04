@@ -22,7 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -200,19 +200,54 @@ fun App(viewModel: AppViewModel) {
                                     onBack = viewModel::onBack,
                                     onSave = viewModel::saveProfile,
                                 )
-                            Screen.CHAT ->
+                            Screen.CHAT -> {
+                                val currentChat = state.currentChat
+                                val chatId = currentChat?.id
+                                val pendingForChat = chatId?.let { state.pendingSends[it] }.orEmpty()
+                                val visibleMessages =
+                                    remember(state.messages, pendingForChat) {
+                                        if (pendingForChat.isEmpty()) {
+                                            state.messages
+                                        } else {
+                                            (state.messages + pendingForChat).sortedBy { it.time }
+                                        }
+                                    }
+                                val mergedContacts =
+                                    remember(state.contacts, state.groupMembers) {
+                                        if (state.groupMembers.isEmpty()) {
+                                            state.contacts
+                                        } else {
+                                            state.contacts + state.groupMembers.mapValues { it.value.name }
+                                        }
+                                    }
+                                val senderAvatars =
+                                    remember(state.contactsList, state.groupMembers) {
+                                        val base = state.contactsList.associate { it.id to it.avatarUrl }
+                                        if (state.groupMembers.isEmpty()) {
+                                            base
+                                        } else {
+                                            base +
+                                                state.groupMembers.mapValues { it.value.avatarUrl }
+                                        }
+                                    }
+                                val chatTyping = chatId?.let { state.typing[it] }
+                                val typingText =
+                                    remember(chatId, chatTyping, currentChat?.isDialog, mergedContacts) {
+                                        state.typingText(chatId, mergedContacts)
+                                    }
+                                val downloadedFileIds = remember(state.downloadedFiles) { state.downloadedFiles.keys }
+                                val onOpenGroup: () -> Unit =
+                                    remember(currentChat, viewModel) {
+                                        {
+                                            if (currentChat != null) viewModel.openGroup(currentChat)
+                                        }
+                                    }
                                 ChatScreen(
-                                    chat = state.currentChat,
-                                    // Includes bubbles whose attachments are still
-                                    // uploading, so they survive leaving the chat.
-                                    messages = state.visibleMessages,
+                                    chat = currentChat,
+                                    messages = visibleMessages,
                                     myId = state.account?.userId ?: -1L,
-                                    // Merge resolved non-contact group members so their
-                                    // name + avatar show instead of a "—" placeholder.
-                                    contacts = state.contacts + state.groupMembers.mapValues { it.value.name },
-                                    senderAvatars =
-                                        state.contactsList.associate { it.id to it.avatarUrl } +
-                                            state.groupMembers.mapValues { it.value.avatarUrl },
+                                    contacts = mergedContacts,
+                                    senderAvatars = senderAvatars,
                                     unreadAtOpen = state.openUnreadCount,
                                     busy = state.busy,
                                     error = state.error,
@@ -221,11 +256,7 @@ fun App(viewModel: AppViewModel) {
                                     sendingAttachment = state.sendingAttachment,
                                     stagedMedia = state.stagedMedia,
                                     initialDraft = state.draft,
-                                    typingText =
-                                        state.typingText(
-                                            state.currentChat?.id,
-                                            state.contacts + state.groupMembers.mapValues { it.value.name },
-                                        ),
+                                    typingText = typingText,
                                     onlineUsers = state.onlineUsers,
                                     presence = state.presence,
                                     onLoadOlder = viewModel::loadOlder,
@@ -254,19 +285,22 @@ fun App(viewModel: AppViewModel) {
                                     onVideoNoteClick = viewModel::toggleVideoNote,
                                     playingVideoNote = state.playingVideoNote,
                                     onFileClick = viewModel::openOrDownloadFile,
-                                    downloadedFiles = state.downloadedFiles.keys,
+                                    downloadedFiles = downloadedFileIds,
                                     downloadingFiles = state.downloadingFiles,
                                     onCancelReply = viewModel::cancelReply,
                                     onDeleteChat = viewModel::deleteCurrentChat,
                                     onLeaveGroup = viewModel::leaveCurrentGroup,
-                                    onOpenGroup = { state.currentChat?.let { viewModel.openGroup(it) } },
+                                    onOpenGroup = onOpenGroup,
                                     readMarks = state.readMarks,
                                     readingMessageId = state.readingMessageId,
                                     readMarksLoading = state.readMarksLoading,
                                     onShowReadBy = viewModel::openReadBy,
                                     onCloseReadBy = viewModel::closeReadBy,
                                     readerInfo = viewModel::readerInfo,
+                                    recentEmojis = state.recentEmojis,
+                                    onEmojiUsed = viewModel::recordEmojiUsed,
                                 )
+                            }
                             Screen.GROUP ->
                                 GroupScreen(
                                     group = state.viewingGroup,

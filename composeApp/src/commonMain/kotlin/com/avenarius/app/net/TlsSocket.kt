@@ -1,5 +1,17 @@
 package com.avenarius.app.net
 
+/** Abstraction over a stream socket so [MobileTransport] can be unit-tested without network I/O. */
+interface RawSocket {
+    suspend fun connect()
+
+    suspend fun write(bytes: ByteArray)
+
+    /** Reads exactly [buffer].size bytes, suspending until they arrive. */
+    suspend fun readFully(buffer: ByteArray)
+
+    fun close()
+}
+
 /**
  * A blocking TLS client socket, exposed as suspend functions. The mobile Max
  * protocol runs over a raw TLS/TCP connection (not HTTP), so we need plain
@@ -9,13 +21,13 @@ package com.avenarius.app.net
 expect class TlsSocket(
     host: String,
     port: Int,
-) {
-    suspend fun connect()
+) : RawSocket {
+    override suspend fun connect()
 
-    suspend fun write(bytes: ByteArray)
+    override suspend fun write(bytes: ByteArray)
 
     /** Reads exactly [buffer].size bytes, suspending until they arrive. */
-    suspend fun readFully(buffer: ByteArray)
+    override suspend fun readFully(buffer: ByteArray)
 
-    fun close()
+    override fun close()
 }

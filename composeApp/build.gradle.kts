@@ -1,6 +1,7 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.time.Duration
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -9,6 +10,11 @@ plugins {
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.kotlinSerialization)
     alias(libs.plugins.ktlint)
+    jacoco
+}
+
+configure<JacocoPluginExtension> {
+    toolVersion = "0.8.16"
 }
 
 // ktlint: style/format checks. `./gradlew ktlintCheck` to verify, `ktlintFormat`
@@ -66,6 +72,9 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation(libs.kotlinx.coroutines.test)
+            implementation(libs.ktor.client.mock)
+            @OptIn(org.jetbrains.compose.ExperimentalComposeLibrary::class)
+            implementation(compose.uiTest)
         }
 
         androidMain.dependencies {
@@ -182,5 +191,63 @@ compose.desktop {
             packageName = "Avenarius"
             packageVersion = "1.0.0"
         }
+    }
+}
+
+val desktopTest =
+    tasks.named<Test>("desktopTest") {
+        maxParallelForks = 2
+        timeout.set(Duration.ofSeconds(240))
+    }
+
+tasks.register<JacocoReport>("jacocoDesktopTestReport") {
+    dependsOn(desktopTest)
+    executionData(
+        desktopTest.map {
+            it.extensions.getByType<JacocoTaskExtension>().destinationFile!!
+        },
+    )
+    val desktopMainCompilation =
+        kotlin
+            .jvm("desktop")
+            .compilations
+            .getByName("main")
+    sourceDirectories.setFrom(
+        files(
+            "src/commonMain/kotlin",
+            "src/jvmShared/kotlin",
+            "src/desktopMain/kotlin",
+        ),
+    )
+    classDirectories.setFrom(
+        desktopMainCompilation.output.classesDirs.asFileTree.matching {
+            exclude(
+                "com/avenarius/app/resources/**",
+                "**/ComposableSingletons*",
+                "**/*\$\$serializer*",
+                "**/*\$Companion*",
+                "**/*\$DefaultImpls*",
+                "com/avenarius/app/MainKt*",
+                "com/avenarius/app/debug/**",
+                "**/TlsSocket*",
+                "**/MediaPicker_jvmKt*",
+                "**/VoiceRecorder_jvmKt*",
+                "**/VoiceAudio*",
+                "**/VideoPlayer_jvmKt*",
+                "**/Downloader_jvmKt*",
+                "**/Sharer_jvmKt*",
+                "**/QrScanner_jvmKt*",
+                "**/AppReview_jvmKt*",
+                "**/DeviceContacts_jvmKt*",
+                "**/CallVideoRenderer_jvmKt*",
+                "**/BackHandler_jvmKt*",
+                "**/DynamicColor_jvmKt*",
+            )
+        },
+    )
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+        csv.required.set(true)
     }
 }

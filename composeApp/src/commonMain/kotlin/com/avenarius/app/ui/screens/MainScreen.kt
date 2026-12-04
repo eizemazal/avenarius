@@ -214,7 +214,7 @@ private fun NewChatTab(
                 }
             }
             LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 280.dp)) {
-                items(searchResults, key = { it.chatId }) { result ->
+                items(searchResults, key = { it.chatId }, contentType = { "search" }) { result ->
                     Row(
                         Modifier.fillMaxWidth().clickableRow { onPickResult(result) }.padding(vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -256,8 +256,8 @@ private fun NewGroupTab(
     val book =
         remember(deviceContacts, serverNames) { deviceContacts.filter { it.name.lowercase() !in serverNames }.distinctBy { it.phone } }
     val q = filter.trim()
-    val shownServer = contacts.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) }
-    val shownBook = book.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) }
+    val shownServer = remember(contacts, q) { contacts.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) } }
+    val shownBook = remember(book, q) { book.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) } }
     Column {
         OutlinedTextField(
             value = groupName,
@@ -281,10 +281,10 @@ private fun NewGroupTab(
             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
         )
         LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 240.dp)) {
-            items(shownServer, key = { "u${it.id}" }) { c ->
+            items(shownServer, key = { "u${it.id}" }, contentType = { "person" }) { c ->
                 PickPersonRow(c.name, c.avatarUrl, null, c.id in selectedIds) { on -> onToggleId(c.id, on) }
             }
-            items(shownBook, key = { "p${it.phone}" }) { c ->
+            items(shownBook, key = { "p${it.phone}" }, contentType = { "person" }) { c ->
                 PickPersonRow(c.name, null, c.phone, c.phone in selectedPhones) { on -> onTogglePhone(c.phone, on) }
             }
         }
@@ -458,7 +458,17 @@ internal fun MainScreen(
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
             when (state.tab) {
-                Tab.CHATS ->
+                Tab.CHATS -> {
+                    val typingMap =
+                        remember(state.typing, state.chats, state.contacts) {
+                            if (state.typing.isEmpty()) {
+                                emptyMap()
+                            } else {
+                                state.typing.keys
+                                    .mapNotNull { id -> state.typingText(id, state.contacts)?.let { id to it } }
+                                    .toMap()
+                            }
+                        }
                     ChatsTab(
                         chats = state.chats,
                         myId = state.account?.userId ?: -1L,
@@ -466,10 +476,7 @@ internal fun MainScreen(
                         peers = state.groupMembers,
                         online = state.onlineUsers,
                         drafts = state.drafts,
-                        typing =
-                            state.typing.keys
-                                .mapNotNull { id -> state.typingText(id, state.contacts)?.let { id to it } }
-                                .toMap(),
+                        typing = typingMap,
                         query = if (searchActive) chatQuery else "",
                         isRefreshing = state.refreshing,
                         onRefresh = vm::refresh,
@@ -483,6 +490,7 @@ internal fun MainScreen(
                         onRateLater = vm::rateLater,
                         onRateNever = vm::rateNever,
                     )
+                }
                 Tab.CONTACTS -> ContactsTab(state.contactsList, state.onlineUsers, vm::openUser)
                 Tab.SETTINGS ->
                     SettingsTab(
@@ -546,6 +554,7 @@ private fun ChatsTab(
     var filter by remember { mutableStateOf(ChatFilter.ALL) }
     var menuFor by remember { mutableStateOf<Long?>(null) }
     val haptic = LocalHapticFeedback.current
+    val contactAvatars = remember(contacts) { contacts.associate { it.id to it.avatarUrl } }
     val visibleChats =
         remember(chats, query, filter, pinned) {
             val q = query.trim()
@@ -581,7 +590,7 @@ private fun ChatsTab(
             } else {
                 LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                     if (showRatePrompt && query.isBlank()) {
-                        item(key = "rate-prompt") {
+                        item(key = "rate-prompt", contentType = "rate-prompt") {
                             RatePromptCard(
                                 onRate = {
                                     launchReview()
@@ -592,15 +601,13 @@ private fun ChatsTab(
                             )
                         }
                     }
-                    items(visibleChats, key = { it.id }) { chat ->
+                    items(visibleChats, key = { it.id }, contentType = { "chat" }) { chat ->
                         val otherId = if (chat.isDialog) chat.id xor myId else null
                         // Dialogs take their avatar from the contact (or a resolved
                         // non-contact peer); groups carry their own.
                         val avatarUrl =
                             if (chat.isDialog) {
-                                otherId?.let { id ->
-                                    contacts.firstOrNull { it.id == id }?.avatarUrl ?: peers[id]?.avatarUrl
-                                }
+                                otherId?.let { id -> contactAvatars[id] ?: peers[id]?.avatarUrl }
                             } else {
                                 chat.avatarUrl
                             }
@@ -754,10 +761,22 @@ private fun ChatFilterRow(
     selected: ChatFilter,
     onSelect: (ChatFilter) -> Unit,
 ) {
+    val unreadCounts =
+        remember(chats) {
+            IntArray(ChatFilter.entries.size).also { counts ->
+                for (chat in chats) {
+                    if (chat.unreadCount > 0 && !chat.muted) {
+                        for (f in ChatFilter.entries) {
+                            if (f.matches(chat)) counts[f.ordinal]++
+                        }
+                    }
+                }
+            }
+        }
     PrimaryScrollableTabRow(selectedTabIndex = selected.ordinal, edgePadding = 8.dp) {
         ChatFilter.entries.forEach { f ->
             val active = f == selected
-            val unread = chats.count { f.matches(it) && it.unreadCount > 0 && !it.muted }
+            val unread = unreadCounts[f.ordinal]
             Tab(
                 selected = active,
                 onClick = { onSelect(f) },
@@ -810,7 +829,7 @@ private fun ContactsTab(
         return
     }
     LazyColumn(Modifier.fillMaxSize()) {
-        items(contacts, key = { it.id }) { c ->
+        items(contacts, key = { it.id }, contentType = { "contact" }) { c ->
             Row(
                 Modifier.fillMaxWidth().clickableRow { onOpenUser(c.id) }.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,

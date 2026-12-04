@@ -42,12 +42,14 @@ import com.avenarius.app.net.PasswordSetupRequiredException
 import com.avenarius.app.net.Presence
 import com.avenarius.app.net.Privacy
 import com.avenarius.app.ui.AppLinks.MAX_RECOVERY_DEFAULT
+import com.avenarius.app.ui.components.recordRecentEmoji
 import com.avenarius.app.ui.theme.Accent
 import com.avenarius.app.ui.theme.ThemeMode
 import com.avenarius.app.ui.theme.accentOf
 import com.avenarius.app.ui.theme.prefValue
 import com.avenarius.app.ui.theme.themeModeOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -172,10 +174,12 @@ fun AppState.typingText(
     names: Map<Long, String>,
 ): String? {
     if (chatId == null) return null
+    val chatTyping = typing[chatId] ?: return null
+    if (chatTyping.isEmpty()) return null
     val now = nowMillis()
-    val users = typing[chatId]?.filterValues { it > now }?.keys.orEmpty()
+    val users = chatTyping.filterValues { it > now }.keys
     if (users.isEmpty()) return null
-    val isDialog = chats.firstOrNull { it.id == chatId }?.isDialog ?: true
+    val isDialog = if (currentChat?.id == chatId) currentChat.isDialog else chats.firstOrNull { it.id == chatId }?.isDialog ?: true
     if (isDialog) return "печатает…"
     val labels = users.map { names[it] ?: "Кто-то" }
     return when (labels.size) {
@@ -340,6 +344,8 @@ data class AppState(
     val playingVideoNote: PlayingVideoNote? = null,
     /** The in-progress voice/video call (ringing, dialing, or active), or null. */
     val call: CallState? = null,
+    /** Most recently chosen emojis (picker + reactions), newest first. */
+    val recentEmojis: List<String> = emptyList(),
 ) {
     /**
      * The open chat's messages with its still-sending bubbles merged in.
@@ -375,6 +381,8 @@ class AppViewModel(
      * the Activity); the default is for desktop and tests.
      */
     private val callSession: CallSession = CallSession(realClient, ::nowMillis),
+    /** Background dispatcher for disk/JSON cache operations; overridden in unit tests. */
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     // Swappable: the demo login (Google Play review account) replaces this with an
     // offline [DemoMaxApi] so it never touches the real servers. [originalClient] is
@@ -393,6 +401,7 @@ class AppViewModel(
                 uiScale = prefs.uiScale,
                 fontScale = prefs.fontScale,
                 pinnedChats = prefs.pinnedChats,
+                recentEmojis = prefs.recentEmojis,
             ),
         )
 
@@ -835,8 +844,8 @@ class AppViewModel(
     // cids with an upload/send job running, so a retry can't double-fire.
     private val activeSends = mutableMapOf<Long, Job>()
 
-    // Unsent per-chat input, loaded once and written back on a debounce.
-    private val drafts: MutableMap<Long, String> by lazy { cache.drafts().toMutableMap() }
+    // Unsent per-chat input, populated off the main thread at startup and flushed on debounce.
+    private val drafts = mutableMapOf<Long, String>()
     private var draftFlushJob: Job? = null
 
     init {
@@ -1108,7 +1117,8 @@ class AppViewModel(
                 .conflate()
                 .collect { snapshot ->
                     if (snapshot != null) {
-                        cache.saveSession(snapshot.copy(savedAt = nowMillis()))
+                        val dated = snapshot.copy(savedAt = nowMillis())
+                        withContext(ioDispatcher) { cache.saveSession(dated) }
                         delay(CACHE_WRITE_THROTTLE_MS)
                     }
                 }
@@ -1125,7 +1135,7 @@ class AppViewModel(
                     // An empty list is "not loaded yet" far more often than "this chat
                     // is empty", so it is left alone rather than wiping a good cache.
                     if (open != null && open.second.isNotEmpty() && !_state.value.demoMode) {
-                        messageCache.save(open.first, open.second)
+                        withContext(ioDispatcher) { messageCache.save(open.first, open.second) }
                         delay(CACHE_WRITE_THROTTLE_MS)
                     }
                 }
@@ -1134,8 +1144,10 @@ class AppViewModel(
         if (prefs.token == null) {
             _state.update { it.copy(screen = Screen.LOGIN) }
         } else {
-            restoreCachedSession()
-            connectWithRetry(freshSession = true)
+            viewModelScope.launch {
+                restoreCachedSession()
+                connectWithRetry(freshSession = true)
+            }
         }
     }
 
@@ -1159,28 +1171,38 @@ class AppViewModel(
     }
 
     /**
-     * Paints the last known chat list before the network answers. Without it the
-     * first frames after launch show placeholder dialog titles ("Диалог <id>"),
-     * because a dialog's title is derived from the contact map when the chat is
-     * parsed — and is only patched up later, one fetchUser per dialog.
+     * Paints the last known chat list before the network answers. Decoded on
+     * [ioDispatcher] so cold startup never blocks the main thread on JSON/file I/O.
      */
-    private fun restoreCachedSession() {
-        // Drafts and download records are stored separately from the chat-list
-        // snapshot, so they are restored even when there is no snapshot to paint.
-        if (drafts.isNotEmpty()) _state.update { it.copy(drafts = drafts.toMap()) }
-        cache.downloadedFiles().takeIf { it.isNotEmpty() }?.let { refs ->
+    private suspend fun restoreCachedSession() {
+        val uid = prefs.userId
+        val (loadedDrafts, refs, cached) =
+            withContext(ioDispatcher) {
+                Triple(
+                    cache.drafts(),
+                    cache.downloadedFiles(),
+                    uid?.let { cache.loadSession(it) },
+                )
+            }
+        if (loadedDrafts.isNotEmpty()) {
+            // Preserve anything typed in the tiny window before restore finished.
+            loadedDrafts.forEach { (k, v) -> drafts.putIfAbsent(k, v) }
+            _state.update { it.copy(drafts = drafts.toMap()) }
+        }
+        if (refs.isNotEmpty()) {
             _state.update { it.copy(downloadedFiles = refs) }
         }
-        val cached = prefs.userId?.let { cache.loadSession(it) } ?: return
-        _state.update {
-            it.copy(
-                screen = Screen.CHATS,
-                account = cached.account ?: it.account,
-                chats = cached.chats,
-                contacts = cached.contacts,
-                contactsList = cached.contactsList,
-                groupMembers = cached.peers,
-            )
+        if (cached != null) {
+            _state.update {
+                it.copy(
+                    screen = if (it.screen == Screen.LOADING) Screen.CHATS else it.screen,
+                    account = cached.account ?: it.account,
+                    chats = if (it.chats.isEmpty()) cached.chats else it.chats,
+                    contacts = if (it.contacts.isEmpty()) cached.contacts else it.contacts,
+                    contactsList = if (it.contactsList.isEmpty()) cached.contactsList else it.contactsList,
+                    groupMembers = if (it.groupMembers.isEmpty()) cached.peers else it.groupMembers,
+                )
+            }
         }
     }
 
@@ -1252,19 +1274,22 @@ class AppViewModel(
      * (and a state update) once typing settles or the chat closes is enough.
      */
     private fun persistDrafts() {
-        cache.saveDrafts(drafts)
-        _state.update { it.copy(drafts = drafts.toMap()) }
+        val snapshot = drafts.toMap()
+        _state.update { it.copy(drafts = snapshot) }
+        viewModelScope.launch(ioDispatcher) { cache.saveDrafts(snapshot) }
     }
 
     /** Drops all locally stored data (snapshot + drafts). Used when the account goes away. */
     private fun wipeLocalData() {
         draftFlushJob?.cancel()
         drafts.clear()
-        cache.clearAll()
-        messageCache.clear()
         outgoing.clear()
         activeSends.values.forEach { it.cancel() }
         activeSends.clear()
+        viewModelScope.launch(ioDispatcher) {
+            cache.clearAll()
+            messageCache.clear()
+        }
     }
 
     /**
@@ -1273,30 +1298,35 @@ class AppViewModel(
      * on the next sync or incoming message.
      */
     fun clearCache() {
-        cache.clearCache()
-        messageCache.clear()
         _state.update { it.copy(notice = "Кэш очищен") }
-        refreshCacheSize()
-        // Emptying the image cache can mean deleting thousands of files, so it goes
-        // off the main thread — and the size is re-read once it's done.
         viewModelScope.launch {
-            withContext(Dispatchers.Default) { ImageDiskCache.clear() }
+            withContext(ioDispatcher) {
+                cache.clearCache()
+                messageCache.clear()
+                ImageDiskCache.clear()
+            }
             refreshCacheSize()
         }
     }
 
     /**
-     * Re-reads what the caches hold (the settings screen shows it). Both parts are
-     * cheap to measure: the data side is a handful of files, and Coil tracks its own
-     * size rather than walking the directory.
+     * Re-reads what the caches hold (the settings screen shows it) off the main
+     * thread so walking the message-blob directory never stalls UI frames.
      */
-    fun refreshCacheSize() =
-        _state.update {
-            it.copy(
-                dataCacheBytes = cache.sizeBytes() + messageCache.sizeBytes(),
-                imageCacheBytes = ImageDiskCache.sizeBytes,
-            )
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            val (dataBytes, imageBytes) =
+                withContext(ioDispatcher) {
+                    (cache.sizeBytes() + messageCache.sizeBytes()) to ImageDiskCache.sizeBytes
+                }
+            _state.update {
+                it.copy(
+                    dataCacheBytes = dataBytes,
+                    imageCacheBytes = imageBytes,
+                )
+            }
         }
+    }
 
     /**
      * Establishes the session and keeps retrying on transient failures (with
@@ -1662,15 +1692,13 @@ class AppViewModel(
     }
 
     fun openChat(chat: Chat) {
-        // Snapshot the unread count now (for the "new messages" divider), since
-        // we're about to clear it by marking the chat read.
-        // Paint the cached tail straight away; the history fetch below replaces it.
-        val cached = messageCache.load(chat.id)
+        // Switch screen immediately without blocking the tap frame on disk I/O;
+        // the cached tail loads on ioDispatcher right before the network history fetch.
         _state.update {
             it.copy(
                 screen = Screen.CHAT,
                 currentChat = chat,
-                messages = cached,
+                messages = emptyList(),
                 draft = drafts[chat.id] ?: "",
                 openUnreadCount = chat.unreadCount,
                 loadingOlder = false,
@@ -1678,15 +1706,23 @@ class AppViewModel(
             )
         }
         launchBusy {
+            val cached = withContext(ioDispatcher) { messageCache.load(chat.id) }
+            if (cached.isNotEmpty()) {
+                _state.update { s ->
+                    if (s.currentChat?.id == chat.id && s.messages.isEmpty()) s.copy(messages = cached) else s
+                }
+            }
             val history =
                 withReadMarks(
                     client.fetchHistory(chat.id, fromTime = nowMillis(), count = 50),
                     chat,
                 )
-            _state.update { it.copy(messages = history) }
+            _state.update { s -> if (s.currentChat?.id == chat.id) s.copy(messages = history) else s }
             // Cached at once rather than waiting for the throttled collector: this is
             // the authoritative copy, and it's what the next open will paint.
-            if (!_state.value.demoMode) messageCache.save(chat.id, history)
+            if (!_state.value.demoMode) {
+                withContext(ioDispatcher) { messageCache.save(chat.id, history) }
+            }
             resolveUnknownSenders(history)
             // Mark read on the server and clear the local unread badge.
             history.lastOrNull()?.let { last ->
@@ -2902,8 +2938,8 @@ class AppViewModel(
                     }
                 if (reference != null) {
                     val refs = _state.value.downloadedFiles + (file.fileId to reference)
-                    cache.saveDownloadedFiles(refs)
                     _state.update { it.copy(downloadedFiles = refs) }
+                    withContext(ioDispatcher) { cache.saveDownloadedFiles(refs) }
                 }
             } finally {
                 _state.update { it.copy(downloadingFiles = it.downloadingFiles - file.fileId) }
@@ -3030,8 +3066,8 @@ class AppViewModel(
 
     private fun forgetDownloadedFile(fileId: Long) {
         val refs = _state.value.downloadedFiles - fileId
-        cache.saveDownloadedFiles(refs)
         _state.update { it.copy(downloadedFiles = refs) }
+        viewModelScope.launch(ioDispatcher) { cache.saveDownloadedFiles(refs) }
     }
 
     /** Edits our own [msg] to [newText] (optimistically updates the bubble). */
@@ -3068,6 +3104,14 @@ class AppViewModel(
 
     fun cancelReply() = _state.update { it.copy(replyingTo = null) }
 
+    /** Records [emoji] at the front of the MRU emoji list and persists it off-thread. */
+    fun recordEmojiUsed(emoji: String) {
+        val updated = recordRecentEmoji(_state.value.recentEmojis, emoji)
+        if (updated == _state.value.recentEmojis) return
+        _state.update { it.copy(recentEmojis = updated) }
+        viewModelScope.launch(ioDispatcher) { prefs.recentEmojis = updated }
+    }
+
     /**
      * Toggles our [emoji] reaction on [msg]: tapping the one we already chose removes
      * it. Updates the bubble optimistically, then tells the server.
@@ -3081,6 +3125,7 @@ class AppViewModel(
         // Tapping our current reaction clears it; otherwise it replaces/sets ours.
         val had = msg.reactions.any { it.mine && it.emoji == emoji }
         val target = if (had) null else emoji
+        if (target != null) recordEmojiUsed(target)
         _state.update { s ->
             s.copy(messages = s.messages.map { if (it.id == id) applyMyReaction(it, target) else it })
         }

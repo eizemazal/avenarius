@@ -68,6 +68,15 @@ class Prefs(
                 ?.toSet() ?: emptySet()
         set(value) = storage.putString(KEY_PINNED, value.joinToString(",").ifEmpty { null })
 
+    /** Most recently picked emojis (newline/tab-free tokens separated by commas); survives logout. */
+    var recentEmojis: List<String>
+        get() =
+            storage
+                .getString(KEY_RECENT_EMOJIS)
+                ?.split(',')
+                ?.filter { it.isNotBlank() } ?: emptyList()
+        set(value) = storage.putString(KEY_RECENT_EMOJIS, value.joinToString(",").ifEmpty { null })
+
     /** Accent color name (see Accent); like the theme, survives logout. */
     var accent: String?
         get() = storage.getString(KEY_ACCENT)
@@ -114,6 +123,7 @@ class Prefs(
         val FONT_SCALE_RANGE = 0.8f..1.5f
         private const val KEY_ACCENT = "accent"
         private const val KEY_PINNED = "pinned_chats"
+        private const val KEY_RECENT_EMOJIS = "recent_emojis"
         private const val KEY_UI_SCALE = "ui_scale"
         private const val KEY_FONT_SCALE = "font_scale"
         private const val KEY_TOKEN = "login_token"

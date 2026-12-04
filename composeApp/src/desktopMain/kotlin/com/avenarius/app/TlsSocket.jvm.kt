@@ -11,12 +11,12 @@ import javax.net.ssl.SSLSocketFactory
 actual class TlsSocket actual constructor(
     private val host: String,
     private val port: Int,
-) {
+) : RawSocket {
     private var socket: SSLSocket? = null
     private var input: DataInputStream? = null
     private var output: OutputStream? = null
 
-    actual suspend fun connect() =
+    actual override suspend fun connect() =
         withContext(Dispatchers.IO) {
             val s = SSLSocketFactory.getDefault().createSocket() as SSLSocket
             try {
@@ -35,19 +35,19 @@ actual class TlsSocket actual constructor(
             output = s.outputStream
         }
 
-    actual suspend fun write(bytes: ByteArray) =
+    actual override suspend fun write(bytes: ByteArray) =
         withContext(Dispatchers.IO) {
             val o = output ?: error("socket not connected")
             o.write(bytes)
             o.flush()
         }
 
-    actual suspend fun readFully(buffer: ByteArray) =
+    actual override suspend fun readFully(buffer: ByteArray) =
         withContext(Dispatchers.IO) {
             (input ?: error("socket not connected")).readFully(buffer)
         }
 
-    actual fun close() {
+    actual override fun close() {
         runCatching { socket?.close() }
     }
 }

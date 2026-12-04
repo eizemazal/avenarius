@@ -10,6 +10,7 @@ import io.ktor.websocket.send
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +26,67 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+
+/** Minimal WebSocket session abstraction so [CallSignaling] can be tested without live sockets. */
+interface SignalingSocket {
+    val incoming: ReceiveChannel<Frame>
+
+    suspend fun send(text: String)
+
+    suspend fun close()
+}
+
+/** Signaling client contract consumed by [CallSession]. */
+interface CallSignalingClient {
+    val remoteSdp: SharedFlow<CallSignaling.RemoteSdp>
+    val remoteCandidate: SharedFlow<CallSignaling.RemoteCandidate>
+    val events: SharedFlow<CallSignaling.SignalingEvent>
+
+    suspend fun connect()
+
+    suspend fun sendSdp(
+        participantId: Long,
+        type: String,
+        sdp: String,
+    )
+
+    suspend fun sendCandidate(
+        participantId: Long,
+        candidate: String,
+        sdpMid: String?,
+        sdpMLineIndex: Int?,
+        usernameFragment: String? = null,
+    )
+
+    suspend fun acceptCall(
+        micEnabled: Boolean,
+        cameraEnabled: Boolean,
+    )
+
+    suspend fun changeMediaSettings(
+        micEnabled: Boolean,
+        cameraEnabled: Boolean,
+    )
+
+    suspend fun hangup(reason: String = "HUNGUP")
+
+    fun close()
+}
+
+/** Default WebSocket factory backed by Ktor's [webSocketSession]. */
+internal suspend fun defaultSignalingSocket(
+    client: HttpClient,
+    url: String,
+): SignalingSocket {
+    val ws = client.webSocketSession(urlString = url)
+    return object : SignalingSocket {
+        override val incoming: ReceiveChannel<Frame> get() = ws.incoming
+
+        override suspend fun send(text: String) = ws.send(text)
+
+        override suspend fun close() = ws.close()
+    }
+}
 
 /**
  * STAGE 2 of a call: the WebRTC signaling channel to the SFU (videowebrtc.okcdn.ru).
@@ -44,21 +106,22 @@ class CallSignaling(
     /** `start` for the caller, `accept` for the callee — appended to the ws2 URL. */
     private val tgt: String = "start",
     private val http: HttpClient = createHttpClient(),
-) {
+    private val socketFactory: suspend (HttpClient, String) -> SignalingSocket = ::defaultSignalingSocket,
+) : CallSignalingClient {
     private val scope = CoroutineScope(SupervisorJob())
-    private var session: io.ktor.client.plugins.websocket.DefaultClientWebSocketSession? = null
+    private var session: SignalingSocket? = null
     private var receiveJob: Job? = null
     private val seqLock = Mutex()
     private var sequence = 0
 
     private val _remoteSdp = MutableSharedFlow<RemoteSdp>(extraBufferCapacity = 8)
-    val remoteSdp: SharedFlow<RemoteSdp> = _remoteSdp
+    override val remoteSdp: SharedFlow<RemoteSdp> = _remoteSdp
 
     private val _remoteCandidate = MutableSharedFlow<RemoteCandidate>(extraBufferCapacity = 64)
-    val remoteCandidate: SharedFlow<RemoteCandidate> = _remoteCandidate
+    override val remoteCandidate: SharedFlow<RemoteCandidate> = _remoteCandidate
 
     private val _events = MutableSharedFlow<SignalingEvent>(extraBufferCapacity = 16)
-    val events: SharedFlow<SignalingEvent> = _events
+    override val events: SharedFlow<SignalingEvent> = _events
 
     /** SDP offer/answer relayed by the SFU. */
     data class RemoteSdp(
@@ -111,8 +174,8 @@ class CallSignaling(
     }
 
     /** Opens the ws2 WebSocket and starts the receive loop. */
-    suspend fun connect() {
-        val s = http.webSocketSession(urlString = withRequiredParams(setup.wsEndpoint, tgt))
+    override suspend fun connect() {
+        val s = socketFactory(http, withRequiredParams(setup.wsEndpoint, tgt))
         session = s
         receiveJob =
             scope.launch {
@@ -179,7 +242,7 @@ class CallSignaling(
     }
 
     /** Sends our local SDP (offer or answer) to [participantId] via `transmit-data`. */
-    suspend fun sendSdp(
+    override suspend fun sendSdp(
         participantId: Long,
         type: String,
         sdp: String,
@@ -194,12 +257,12 @@ class CallSignaling(
     }
 
     /** Sends a local trickle ICE candidate to [participantId] via `transmit-data`. */
-    suspend fun sendCandidate(
+    override suspend fun sendCandidate(
         participantId: Long,
         candidate: String,
         sdpMid: String?,
         sdpMLineIndex: Int?,
-        usernameFragment: String? = null,
+        usernameFragment: String?,
     ) = sendCommand(CMD_TRANSMIT_DATA) {
         put("participantId", participantId)
         put("participantType", "USER")
@@ -214,7 +277,7 @@ class CallSignaling(
     }
 
     /** Accepts an inbound call (callee side), then announces our media state. */
-    suspend fun acceptCall(
+    override suspend fun acceptCall(
         micEnabled: Boolean,
         cameraEnabled: Boolean,
     ) {
@@ -223,13 +286,13 @@ class CallSignaling(
     }
 
     /** Tells the SFU our mic/camera changed. */
-    suspend fun changeMediaSettings(
+    override suspend fun changeMediaSettings(
         micEnabled: Boolean,
         cameraEnabled: Boolean,
     ) = sendCommand(CMD_CHANGE_MEDIA_SETTINGS) { putMediaSettings(micEnabled, cameraEnabled) }
 
     /** Ends the call on the SFU. */
-    suspend fun hangup(reason: String = "HUNGUP") = sendCommand(CMD_HANGUP) { put("reason", reason) }
+    override suspend fun hangup(reason: String) = sendCommand(CMD_HANGUP) { put("reason", reason) }
 
     private fun kotlinx.serialization.json.JsonObjectBuilder.putMediaSettings(
         micEnabled: Boolean,
@@ -260,7 +323,7 @@ class CallSignaling(
         runCatching { s.send(msg.toString()) }
     }
 
-    fun close() {
+    override fun close() {
         closing = true
         receiveJob?.cancel()
         val s = session

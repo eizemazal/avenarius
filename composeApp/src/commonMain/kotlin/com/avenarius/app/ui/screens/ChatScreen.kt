@@ -7,9 +7,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -59,6 +61,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,6 +72,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -77,24 +82,29 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import coil3.compose.SubcomposeAsyncImage
 import com.avenarius.app.model.Chat
 import com.avenarius.app.model.FileAttach
 import com.avenarius.app.model.LinkPreview
@@ -120,7 +130,11 @@ import com.avenarius.app.ui.VideoPlayer
 import com.avenarius.app.ui.cameraCaptureSupported
 import com.avenarius.app.ui.components.Avatar
 import com.avenarius.app.ui.components.CenteredSpinner
+import com.avenarius.app.ui.components.EmojiPickerPanel
 import com.avenarius.app.ui.components.LinkedText
+import com.avenarius.app.ui.components.deletePreviousEmojiOrChar
+import com.avenarius.app.ui.components.insertEmojiAtSelection
+import com.avenarius.app.ui.components.jumboEmojiCount
 import com.avenarius.app.ui.components.openUriSafely
 import com.avenarius.app.ui.components.senderNameColor
 import com.avenarius.app.ui.formatClock
@@ -219,8 +233,13 @@ internal fun ChatScreen(
     onCloseReadBy: () -> Unit = {},
     /** Resolves a reader's name + avatar for the sheet. */
     readerInfo: (Long) -> UserInfo = { UserInfo(it, "Пользователь $it") },
+    /** MRU emojis shown in the first tab of the emoji picker. */
+    recentEmojis: List<String> = emptyList(),
+    /** Called when an emoji is inserted from the picker so MRU order stays fresh. */
+    onEmojiUsed: (String) -> Unit = {},
 ) {
-    var draft by remember(chat?.id) { mutableStateOf(initialDraft) }
+    var draftField by remember(chat?.id) { mutableStateOf(TextFieldValue(initialDraft, TextRange(initialDraft.length))) }
+    val draft = draftField.text
     // What was typed before an edit took over the input, so cancelling an edit puts
     // the draft back instead of clearing it.
     var draftBeforeEdit by remember(chat?.id) { mutableStateOf("") }
@@ -230,6 +249,16 @@ internal fun ChatScreen(
     var deleteTarget by remember(chat?.id) { mutableStateOf<Message?>(null) }
     // Photos/videos/files staged for sending, with an optional caption (the draft).
     var pending by remember(chat?.id) { mutableStateOf<List<PickedMedia>>(emptyList()) }
+    var emojiOpen by remember(chat?.id) { mutableStateOf(false) }
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val inputFocusRequester = remember { FocusRequester() }
+    val inputInteractions = remember { MutableInteractionSource() }
+    LaunchedEffect(inputInteractions) {
+        inputInteractions.interactions.collect { interaction ->
+            if (interaction is PressInteraction.Release) emojiOpen = false
+        }
+    }
+    PlatformBackHandler(enabled = emojiOpen) { emojiOpen = false }
     val pickFromGallery = rememberPhotoPickLauncher { pending = pending + it }
     val takePhoto = rememberCameraPhotoLauncher { pending = pending + it }
     val takeVideo = rememberCameraVideoLauncher { pending = pending + it }
@@ -424,7 +453,7 @@ internal fun ChatScreen(
                 if (editing != null) {
                     EditBanner(editing!!.text) {
                         editing = null
-                        draft = draftBeforeEdit
+                        draftField = TextFieldValue(draftBeforeEdit, TextRange(draftBeforeEdit.length))
                     }
                 } else if (replyingTo != null) {
                     ReplyBanner(replyingTo, contacts, myId, onCancelReply)
@@ -529,15 +558,42 @@ internal fun ChatScreen(
                             }
                         }
                         if (!recording) {
+                            IconButton(
+                                onClick = {
+                                    if (emojiOpen) {
+                                        emojiOpen = false
+                                        inputFocusRequester.requestFocus()
+                                        keyboardController?.show()
+                                    } else {
+                                        keyboardController?.hide()
+                                        emojiOpen = true
+                                    }
+                                },
+                                modifier = Modifier.size(38.dp),
+                            ) {
+                                Icon(
+                                    if (emojiOpen) AppIcons.Keyboard else AppIcons.Emoji,
+                                    contentDescription = if (emojiOpen) "Клавиатура" else "Эмодзи",
+                                    tint =
+                                        if (emojiOpen) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                             BasicTextField(
-                                value = draft,
-                                onValueChange = {
-                                    draft = it
+                                value = draftField,
+                                onValueChange = { next ->
+                                    val changed = next.text != draftField.text
+                                    draftField = next
                                     // While editing, the input holds the message being
                                     // edited — that must not overwrite the chat's draft.
-                                    if (editing == null) onDraftChange(it)
+                                    if (changed && editing == null) onDraftChange(next.text)
                                 },
-                                modifier = Modifier.weight(1f).padding(vertical = 10.dp),
+                                interactionSource = inputInteractions,
+                                modifier = Modifier.weight(1f).padding(vertical = 10.dp).focusRequester(inputFocusRequester),
                                 textStyle =
                                     MaterialTheme.typography.bodyLarge.copy(
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -573,6 +629,7 @@ internal fun ChatScreen(
                             }
                             IconButton(
                                 onClick = {
+                                    emojiOpen = false
                                     recording = true
                                     recorder.start()
                                 },
@@ -609,17 +666,17 @@ internal fun ChatScreen(
                                                 target != null -> {
                                                     onEditMessage(target, draft)
                                                     editing = null
-                                                    draft = draftBeforeEdit
+                                                    draftField = TextFieldValue(draftBeforeEdit, TextRange(draftBeforeEdit.length))
                                                 }
                                                 pending.isNotEmpty() -> {
                                                     onSendMedia(pending, draft)
                                                     pending = emptyList()
-                                                    draft = ""
+                                                    draftField = TextFieldValue("")
                                                     onDraftChange("")
                                                 }
                                                 else -> {
                                                     onSend(draft)
-                                                    draft = ""
+                                                    draftField = TextFieldValue("")
                                                     onDraftChange("")
                                                 }
                                             }
@@ -652,13 +709,61 @@ internal fun ChatScreen(
                         }
                     }
                 }
+                if (emojiOpen && !recording) {
+                    EmojiPickerPanel(
+                        recentEmojis = recentEmojis,
+                        onSelectEmoji = { emoji ->
+                            val next = insertEmojiAtSelection(draftField, emoji)
+                            draftField = next
+                            onEmojiUsed(emoji)
+                            if (editing == null) onDraftChange(next.text)
+                        },
+                        onBackspace = {
+                            val next = deletePreviousEmojiOrChar(draftField)
+                            if (next.text != draftField.text) {
+                                draftField = next
+                                if (editing == null) onDraftChange(next.text)
+                            }
+                        },
+                    )
+                }
             }
         },
     ) { padding ->
-        BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
-            // Bubbles may span most of the screen, as messengers do; a fixed cap left a wide
-            // empty margin on large or scaled-down screens and wrapped text early.
-            val bubbleMax = maxWidth * 0.85f
+        val density = LocalDensity.current
+        val haptic = LocalHapticFeedback.current
+        val swipeTriggerPx = with(density) { 56.dp.toPx() }
+        val swipeMaxPx = with(density) { 88.dp.toPx() }
+        val itemCallbacks =
+            remember(
+                onOpenUser,
+                onMediaClick,
+                onReply,
+                onReact,
+                onFileClick,
+                onLinkClick,
+                onVoiceClick,
+                onVoiceSeek,
+                onVideoNoteClick,
+                onRetrySend,
+                onDiscardSend,
+            ) {
+                ChatItemCallbacks(
+                    onOpenUser = onOpenUser,
+                    onOpenMenu = { menuTarget = it },
+                    onMediaClick = onMediaClick,
+                    onSwipeReply = onReply,
+                    onReact = onReact,
+                    onFileClick = onFileClick,
+                    onLinkClick = onLinkClick,
+                    onVoiceClick = onVoiceClick,
+                    onVoiceSeek = onVoiceSeek,
+                    onVideoNoteClick = onVideoNoteClick,
+                    onRetry = onRetrySend,
+                    onDiscard = onDiscardSend,
+                )
+            }
+        Box(Modifier.fillMaxSize().padding(padding)) {
             if (busy && messages.isEmpty()) {
                 CenteredSpinner()
             }
@@ -683,7 +788,11 @@ internal fun ChatScreen(
                 modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                itemsIndexed(messages, key = { _, m -> m.id ?: m.cid ?: m.time }) { index, msg ->
+                itemsIndexed(
+                    messages,
+                    key = { _, m -> m.id ?: m.cid ?: m.time },
+                    contentType = { _, m -> if (m.service != null) "service" else "message" },
+                ) { index, msg ->
                     // A day chip at every date change, as the official client does; the
                     // floating chip above still tracks the day while scrolling.
                     val prevAny = messages.getOrNull(index - 1)
@@ -702,7 +811,6 @@ internal fun ChatScreen(
                     MessageRow(
                         msg = msg,
                         isMine = isMine,
-                        maxWidth = bubbleMax,
                         senderName = contacts[msg.senderId] ?: "—",
                         senderAvatar = senderAvatars[msg.senderId],
                         isGroup = !isDialog,
@@ -711,23 +819,14 @@ internal fun ChatScreen(
                             msg.replyTo?.let { if (it.senderId == myId) "Вы" else contacts[it.senderId] ?: "—" },
                         forwardAuthor =
                             msg.forwardedFrom?.let { if (it == myId) "Вы" else contacts[it] ?: "—" },
-                        onForwardClick = msg.forwardedFrom?.let { id -> { onOpenUser(id) } },
-                        onMediaClick = onMediaClick,
-                        onAvatarClick = { onOpenUser(msg.senderId) },
-                        onClick = { menuTarget = msg },
-                        onSwipeReply = { onReply(msg) },
-                        onReactionClick = { emoji -> onReact(msg, emoji) },
-                        onDownloadFile = { file -> onFileClick(msg, file) },
-                        onLinkClick = onLinkClick,
-                        onVoiceClick = { onVoiceClick(msg) },
-                        onVoiceSeek = onVoiceSeek,
                         voiceState = playingVoice?.takeIf { it.messageId == msg.id },
-                        onVideoNoteClick = { onVideoNoteClick(msg) },
                         videoNoteState = playingVideoNote?.takeIf { it.messageId == msg.id },
                         downloadedFiles = downloadedFiles,
                         downloadingFiles = downloadingFiles,
-                        onRetry = { onRetrySend(msg) },
-                        onDiscard = { onDiscardSend(msg) },
+                        swipeTriggerPx = swipeTriggerPx,
+                        swipeMaxPx = swipeMaxPx,
+                        haptic = haptic,
+                        callbacks = itemCallbacks,
                     )
                 }
             }
@@ -811,7 +910,7 @@ internal fun ChatScreen(
             onEdit = {
                 draftBeforeEdit = draft
                 editing = target
-                draft = target.text
+                draftField = TextFieldValue(target.text, TextRange(target.text.length))
                 menuTarget = null
             },
             onDelete = {
@@ -890,52 +989,81 @@ internal fun ChatScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * Remembered callback bundle shared across all message rows, keeping [MessageRow]
+ * signature small (avoiding multi-word Compose `$changed` bitmasks and 10 MB JIT
+ * compilation arenas) and avoiding per-row lambda allocations on scroll.
+ */
+private class ChatItemCallbacks(
+    val onOpenUser: (Long) -> Unit,
+    val onOpenMenu: (Message) -> Unit,
+    val onMediaClick: (MediaAttach, String?) -> Unit,
+    val onSwipeReply: (Message) -> Unit,
+    val onReact: (Message, String) -> Unit,
+    val onFileClick: (Message, FileAttach) -> Unit,
+    val onLinkClick: (String) -> Boolean,
+    val onVoiceClick: (Message) -> Unit,
+    val onVoiceSeek: (Float) -> Unit,
+    val onVideoNoteClick: (Message) -> Unit,
+    val onRetry: (Message) -> Unit,
+    val onDiscard: (Message) -> Unit,
+)
+
+/**
+ * Caps a bubble to [fraction] of the full conversation row width in a single
+ * measurement pass — replacing `BoxWithConstraints` (which forced SubcomposeLayout
+ * over the entire message list).
+ */
+private fun Modifier.maxBubbleWidth(
+    fraction: Float = 0.85f,
+    extraGutter: Dp = 0.dp,
+): Modifier =
+    layout { measurable, constraints ->
+        val fullWidth =
+            if (constraints.hasBoundedWidth) {
+                constraints.maxWidth + extraGutter.roundToPx()
+            } else {
+                constraints.maxWidth
+            }
+        val cap =
+            if (fullWidth != Constraints.Infinity) {
+                (fullWidth * fraction).roundToInt().coerceAtMost(constraints.maxWidth)
+            } else {
+                constraints.maxWidth
+            }
+        val placeable = measurable.measure(constraints.copy(minWidth = 0, maxWidth = cap))
+        layout(placeable.width, placeable.height) {
+            placeable.placeRelative(0, 0)
+        }
+    }
+
 @Composable
 private fun MessageRow(
     msg: Message,
     isMine: Boolean,
-    /** Widest a bubble may grow (a share of the chat's width). */
-    maxWidth: Dp,
     senderName: String,
     senderAvatar: String?,
     isGroup: Boolean,
     startsRun: Boolean,
     replyAuthor: String?,
     forwardAuthor: String?,
-    onForwardClick: (() -> Unit)?,
-    onMediaClick: (MediaAttach, String?) -> Unit,
-    onAvatarClick: () -> Unit,
-    onClick: () -> Unit,
-    onSwipeReply: () -> Unit,
-    onReactionClick: (String) -> Unit,
-    onDownloadFile: (FileAttach) -> Unit,
-    onLinkClick: (String) -> Boolean,
-    onVoiceClick: () -> Unit,
-    onVoiceSeek: (Float) -> Unit,
-    /** Non-null when this message is the one loaded in the player. */
     voiceState: PlayingVoice?,
-    onVideoNoteClick: () -> Unit,
-    /** Non-null when this message's circle is the one playing. */
     videoNoteState: PlayingVideoNote?,
     downloadedFiles: Set<Long>,
     downloadingFiles: Map<Long, Float>,
-    onRetry: () -> Unit,
-    onDiscard: () -> Unit,
+    swipeTriggerPx: Float,
+    swipeMaxPx: Float,
+    haptic: HapticFeedback,
+    callbacks: ChatItemCallbacks,
 ) {
     // Swipe-to-reply: drag the row left; past the threshold a reply icon is revealed
     // (with a haptic tick) and releasing there starts a reply to this message.
     val scope = rememberCoroutineScope()
     val rowKey = msg.id ?: msg.cid ?: msg.time
     val offsetX = remember(rowKey) { Animatable(0f) }
-    val haptic = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    val triggerPx = with(density) { 56.dp.toPx() }
-    val maxPx = with(density) { 88.dp.toPx() }
     var triggered by remember(rowKey) { mutableStateOf(false) }
 
     Box(Modifier.fillMaxWidth().padding(top = if (startsRun) 6.dp else 0.dp)) {
-        val progress = (-offsetX.value / triggerPx).coerceIn(0f, 1f)
         Icon(
             AppIcons.Reply,
             contentDescription = null,
@@ -946,6 +1074,7 @@ private fun MessageRow(
                     .padding(end = 20.dp)
                     .size(22.dp)
                     .graphicsLayer {
+                        val progress = (-offsetX.value / swipeTriggerPx).coerceIn(0f, 1f)
                         alpha = progress
                         scaleX = progress
                         scaleY = progress
@@ -955,7 +1084,7 @@ private fun MessageRow(
             Modifier.pointerInput(rowKey) {
                 detectHorizontalDragGestures(
                     onDragEnd = {
-                        if (offsetX.value <= -triggerPx) onSwipeReply()
+                        if (offsetX.value <= -swipeTriggerPx) callbacks.onSwipeReply(msg)
                         triggered = false
                         scope.launch { offsetX.animateTo(0f) }
                     },
@@ -964,16 +1093,17 @@ private fun MessageRow(
                         scope.launch { offsetX.animateTo(0f) }
                     },
                 ) { _, dragAmount ->
-                    val target = (offsetX.value + dragAmount).coerceIn(-maxPx, 0f)
-                    if (!triggered && target <= -triggerPx) {
+                    val target = (offsetX.value + dragAmount).coerceIn(-swipeMaxPx, 0f)
+                    if (!triggered && target <= -swipeTriggerPx) {
                         triggered = true
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    } else if (triggered && target > -triggerPx) {
+                    } else if (triggered && target > -swipeTriggerPx) {
                         triggered = false
                     }
                     scope.launch { offsetX.snapTo(target) }
                 }
             }
+        val showGroupGutter = !isMine && isGroup
         Row(
             Modifier
                 .fillMaxWidth()
@@ -983,161 +1113,201 @@ private fun MessageRow(
         ) {
             // Avatars are only meaningful in group chats; in a 1:1 dialog the only
             // other participant is obvious, so no avatar gutter is shown.
-            if (!isMine && isGroup) {
-                if (startsRun) Avatar(senderName, senderAvatar, 32.dp, onClick = onAvatarClick) else Spacer(Modifier.size(32.dp))
+            if (showGroupGutter) {
+                if (startsRun) {
+                    Avatar(senderName, senderAvatar, 32.dp, onClick = { callbacks.onOpenUser(msg.senderId) })
+                } else {
+                    Spacer(Modifier.size(32.dp))
+                }
                 Spacer(Modifier.width(6.dp))
             }
-            // A message that is nothing but a round video gets no bubble: the circle
-            // floats on the conversation, the way other messengers draw them.
-            val bareVideoNote =
-                msg.text.isBlank() &&
-                    msg.voice == null &&
-                    msg.files.isEmpty() &&
-                    msg.linkPreview == null &&
-                    msg.replyTo == null &&
-                    msg.pending.isEmpty() &&
-                    msg.media.size == 1 &&
-                    msg.media.single().isVideoNote
-            val bg =
-                when {
-                    bareVideoNote -> Color.Transparent
-                    isMine -> MaterialTheme.colorScheme.primaryContainer
-                    else -> incomingBubbleColor()
-                }
-            // Without a bubble behind it, the footer sits on the chat background, so it
-            // can't use the on-bubble colour.
-            val fg =
-                when {
-                    bareVideoNote -> MaterialTheme.colorScheme.onSurfaceVariant
-                    isMine -> MaterialTheme.colorScheme.onPrimaryContainer
-                    else -> MaterialTheme.colorScheme.onSurface
-                }
-            // Messages in a run hug each other: the sender-side corners are tight, the first
-            // bubble of a run keeps a round top on that side.
-            val big = 18.dp
-            val tight = 6.dp
-            val bubbleShape =
-                if (isMine) {
-                    RoundedCornerShape(topStart = big, topEnd = if (startsRun) big else tight, bottomEnd = tight, bottomStart = big)
-                } else {
-                    RoundedCornerShape(topStart = if (startsRun) big else tight, topEnd = big, bottomEnd = big, bottomStart = tight)
-                }
             Column(horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
-                Box(
-                    Modifier
-                        .widthIn(max = maxWidth)
-                        .then(if (bareVideoNote) Modifier else Modifier.shadow(0.5.dp, bubbleShape))
-                        .clip(bubbleShape)
-                        .background(bg)
-                        .clickable(onClick = onClick)
-                        .padding(
-                            horizontal = if (bareVideoNote) 0.dp else 10.dp,
-                            vertical = if (bareVideoNote) 0.dp else 6.dp,
-                        ),
-                ) {
-                    Column {
-                        if (isGroup && !isMine && startsRun) {
-                            Text(
-                                senderName,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = senderNameColor(senderName),
-                            )
-                        }
-                        if (forwardAuthor != null) {
-                            Text(
-                                "Переслано от $forwardAuthor",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = fg.copy(alpha = if (onForwardClick != null) 0.95f else 0.75f),
-                                modifier =
-                                    if (onForwardClick != null) {
-                                        Modifier.clickable(onClick = onForwardClick)
-                                    } else {
-                                        Modifier
-                                    },
-                            )
-                            Spacer(Modifier.height(2.dp))
-                        }
-                        msg.replyTo?.let { reply ->
-                            ReplyQuote(replyAuthor ?: "—", reply.text, fg)
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        msg.pending.forEach { item ->
-                            PendingThumbnail(item)
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        if (msg.pending.isNotEmpty()) {
-                            val failed = msg.pending.any { it.state == UploadState.FAILED }
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (failed) {
-                                    PendingAction(AppIcons.Retry, "Повторить отправку", fg, onRetry)
-                                    Spacer(Modifier.width(12.dp))
-                                }
-                                // Always available: an upload in flight can be abandoned,
-                                // and a failed one has to be dismissable.
-                                PendingAction(AppIcons.Close, "Отменить", fg, onDiscard)
-                            }
-                            Spacer(Modifier.height(2.dp))
-                        }
-                        msg.media.forEach { media ->
-                            if (media.isVideoNote) {
-                                // Played in place, inside its circle — not in the
-                                // full-screen rectangular viewer.
-                                VideoNoteView(media, videoNoteState, onVideoNoteClick)
-                            } else {
-                                MediaThumbnail(media, onClick = { onMediaClick(media, msg.id) })
-                            }
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        msg.voice?.let { voice ->
-                            VoiceMessageView(
-                                voice = voice,
-                                fg = fg,
-                                state = voiceState,
-                                onClick = onVoiceClick,
-                                onSeek = onVoiceSeek,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        msg.files.forEach { file ->
-                            FileAttachView(
-                                file = file,
-                                fg = fg,
-                                downloaded = file.fileId in downloadedFiles,
-                                progress = downloadingFiles[file.fileId],
-                                onClick = { onDownloadFile(file) },
-                            )
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        if (msg.text.isNotEmpty()) {
-                            // Own bubbles are accent-tinted, so an accent link could vanish (issue #49):
-                            // draw it in the bubble's text color, underlined.
-                            LinkedText(
-                                msg.text,
-                                MaterialTheme.typography.bodyLarge,
-                                fg,
-                                onLinkClick,
-                                linkColor = if (isMine) fg else MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                        msg.linkPreview?.let { preview -> LinkPreviewCard(preview, fg) }
-                        // Footer line inside the bubble: reactions then time + delivery
-                        // receipt. The row is sized to its content (not the full bubble
-                        // width) so a short message keeps a snug bubble instead of being
-                        // stretched out by the meta row.
-                        Spacer(Modifier.height(2.dp))
-                        // Wraps instead of overflowing the bubble when there are many reactions;
-                        // each line is end-aligned, so the time stays at the trailing edge.
-                        FlowRow(
-                            modifier = Modifier.align(Alignment.End),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            msg.reactions.forEach { r -> ReactionChip(r, fg) { onReactionClick(r.emoji) } }
-                            MessageMeta(msg, isMine, fg, Modifier.align(Alignment.CenterVertically))
-                        }
+                MessageBubbleContent(
+                    msg = msg,
+                    isMine = isMine,
+                    isGroup = isGroup,
+                    startsRun = startsRun,
+                    senderName = senderName,
+                    replyAuthor = replyAuthor,
+                    forwardAuthor = forwardAuthor,
+                    voiceState = voiceState,
+                    videoNoteState = videoNoteState,
+                    downloadedFiles = downloadedFiles,
+                    downloadingFiles = downloadingFiles,
+                    extraGutter = if (showGroupGutter) 38.dp else 0.dp,
+                    callbacks = callbacks,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MessageBubbleContent(
+    msg: Message,
+    isMine: Boolean,
+    isGroup: Boolean,
+    startsRun: Boolean,
+    senderName: String,
+    replyAuthor: String?,
+    forwardAuthor: String?,
+    voiceState: PlayingVoice?,
+    videoNoteState: PlayingVideoNote?,
+    downloadedFiles: Set<Long>,
+    downloadingFiles: Map<Long, Float>,
+    extraGutter: Dp,
+    callbacks: ChatItemCallbacks,
+) {
+    // A message that is nothing but a round video gets no bubble: the circle
+    // floats on the conversation, the way other messengers draw them.
+    val bareVideoNote =
+        msg.text.isBlank() &&
+            msg.voice == null &&
+            msg.files.isEmpty() &&
+            msg.linkPreview == null &&
+            msg.replyTo == null &&
+            msg.pending.isEmpty() &&
+            msg.media.size == 1 &&
+            msg.media.single().isVideoNote
+    val bg =
+        when {
+            bareVideoNote -> Color.Transparent
+            isMine -> MaterialTheme.colorScheme.primaryContainer
+            else -> incomingBubbleColor()
+        }
+    val fg =
+        when {
+            bareVideoNote -> MaterialTheme.colorScheme.onSurfaceVariant
+            isMine -> MaterialTheme.colorScheme.onPrimaryContainer
+            else -> MaterialTheme.colorScheme.onSurface
+        }
+    val big = 18.dp
+    val tight = 6.dp
+    val bubbleShape =
+        if (isMine) {
+            RoundedCornerShape(topStart = big, topEnd = if (startsRun) big else tight, bottomEnd = tight, bottomStart = big)
+        } else {
+            RoundedCornerShape(topStart = if (startsRun) big else tight, topEnd = big, bottomEnd = big, bottomStart = tight)
+        }
+    Box(
+        Modifier
+            .maxBubbleWidth(extraGutter = extraGutter)
+            .then(if (bareVideoNote) Modifier else Modifier.shadow(0.5.dp, bubbleShape))
+            .clip(bubbleShape)
+            .background(bg)
+            .clickable { callbacks.onOpenMenu(msg) }
+            .padding(
+                horizontal = if (bareVideoNote) 0.dp else 10.dp,
+                vertical = if (bareVideoNote) 0.dp else 6.dp,
+            ),
+    ) {
+        Column {
+            if (isGroup && !isMine && startsRun) {
+                Text(
+                    senderName,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = senderNameColor(senderName),
+                )
+            }
+            if (forwardAuthor != null) {
+                val forwardId = msg.forwardedFrom
+                Text(
+                    "Переслано от $forwardAuthor",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = fg.copy(alpha = if (forwardId != null) 0.95f else 0.75f),
+                    modifier =
+                        if (forwardId != null) {
+                            Modifier.clickable { callbacks.onOpenUser(forwardId) }
+                        } else {
+                            Modifier
+                        },
+                )
+                Spacer(Modifier.height(2.dp))
+            }
+            msg.replyTo?.let { reply ->
+                ReplyQuote(replyAuthor ?: "—", reply.text, fg)
+                Spacer(Modifier.height(4.dp))
+            }
+            msg.pending.forEach { item ->
+                PendingThumbnail(item)
+                Spacer(Modifier.height(4.dp))
+            }
+            if (msg.pending.isNotEmpty()) {
+                val failed = msg.pending.any { it.state == UploadState.FAILED }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (failed) {
+                        PendingAction(AppIcons.Retry, "Повторить отправку", fg) { callbacks.onRetry(msg) }
+                        Spacer(Modifier.width(12.dp))
                     }
+                    PendingAction(AppIcons.Close, "Отменить", fg) { callbacks.onDiscard(msg) }
                 }
+                Spacer(Modifier.height(2.dp))
+            }
+            msg.media.forEach { media ->
+                if (media.isVideoNote) {
+                    VideoNoteView(media, videoNoteState) { callbacks.onVideoNoteClick(msg) }
+                } else {
+                    MediaThumbnail(media, onClick = { callbacks.onMediaClick(media, msg.id) })
+                }
+                Spacer(Modifier.height(4.dp))
+            }
+            msg.voice?.let { voice ->
+                VoiceMessageView(
+                    voice = voice,
+                    fg = fg,
+                    state = voiceState,
+                    onClick = { callbacks.onVoiceClick(msg) },
+                    onSeek = callbacks.onVoiceSeek,
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+            msg.files.forEach { file ->
+                FileAttachView(
+                    file = file,
+                    fg = fg,
+                    downloaded = file.fileId in downloadedFiles,
+                    progress = downloadingFiles[file.fileId],
+                    onClick = { callbacks.onFileClick(msg, file) },
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+            if (msg.text.isNotEmpty()) {
+                val plainEmojiOnly =
+                    msg.media.isEmpty() &&
+                        msg.voice == null &&
+                        msg.files.isEmpty() &&
+                        msg.linkPreview == null &&
+                        msg.replyTo == null &&
+                        msg.forwardedFrom == null &&
+                        msg.pending.isEmpty()
+                val jumboCount = if (plainEmojiOnly) remember(msg.text) { jumboEmojiCount(msg.text) } else 0
+                if (jumboCount in 1..3) {
+                    Text(
+                        msg.text,
+                        style = if (jumboCount == 1) MaterialTheme.typography.displaySmall else MaterialTheme.typography.headlineMedium,
+                        color = fg,
+                    )
+                } else {
+                    LinkedText(
+                        msg.text,
+                        MaterialTheme.typography.bodyLarge,
+                        fg,
+                        callbacks.onLinkClick,
+                        linkColor = if (isMine) fg else MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            msg.linkPreview?.let { preview -> LinkPreviewCard(preview, fg) }
+            Spacer(Modifier.height(2.dp))
+            FlowRow(
+                modifier = Modifier.align(Alignment.End),
+                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                msg.reactions.forEach { r -> ReactionChip(r, fg) { callbacks.onReact(msg, r.emoji) } }
+                MessageMeta(msg, isMine, fg, Modifier.align(Alignment.CenterVertically))
             }
         }
     }
@@ -1154,7 +1324,11 @@ private fun StagedAttachments(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            items(items) { media ->
+            itemsIndexed(
+                items,
+                key = { idx, media -> "${media.kind}_${media.fileName}_${media.hashCode()}_$idx" },
+                contentType = { _, media -> media.kind },
+            ) { _, media ->
                 Box(Modifier.size(56.dp)) {
                     Box(
                         Modifier
@@ -1573,6 +1747,9 @@ private val QuickReactions = listOf("❤️", "🥰", "😱", "🤣", "😄", "�
 
 private val MoreReactions = listOf("🔥", "👏", "😢", "🙏", "💯", "🎉", "😡", "🤔")
 
+private val ExtraReactions =
+    listOf("😍", "🤩", "😭", "😎", "🙌", "🤝", "💪", "🥳", "✨", "👀", "🫡", "🤯", "😴", "💔", "✅", "🚀")
+
 /**
  * Floating context menu shown when a message is tapped: a (expandable) reactions
  * bar on top, then Reply / Copy. Tapping the dimmed backdrop dismisses it.
@@ -1636,6 +1813,19 @@ private fun MessageContextMenu(
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             MoreReactions.forEach { emoji ->
+                                Text(
+                                    emoji,
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    modifier = Modifier.clickable { onReact(emoji) },
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.widthIn(max = 280.dp).horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            ExtraReactions.forEach { emoji ->
                                 Text(
                                     emoji,
                                     style = MaterialTheme.typography.headlineSmall,
@@ -1730,7 +1920,7 @@ private fun ReadBySheet(
                     else -> {
                         HorizontalDivider()
                         LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                            items(readers, key = { it.id }) { reader ->
+                            items(readers, key = { it.id }, contentType = { "reader" }) { reader ->
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
@@ -1862,6 +2052,10 @@ private fun PendingThumbnail(item: PendingAttach) {
  * A round video message: its thumbnail until tapped, then the video playing inside
  * the same circle.
  */
+private const val TILE_LOADING = 0
+private const val TILE_READY = 1
+private const val TILE_ERROR = 2
+
 @Composable
 private fun VideoNoteView(
     media: MediaAttach,
@@ -1876,13 +2070,18 @@ private fun VideoNoteView(
         if (url != null) {
             VideoPlayer(url, Modifier.matchParentSize(), crop = true)
         } else {
-            SubcomposeAsyncImage(
+            var tileState by remember(media.url) { mutableIntStateOf(TILE_LOADING) }
+            if (tileState != TILE_READY) {
+                MediaTilePlaceholder(loading = tileState == TILE_LOADING)
+            }
+            AsyncImage(
                 model = media.url,
                 contentDescription = "Видеосообщение",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.matchParentSize(),
-                loading = { MediaTilePlaceholder(loading = true) },
-                error = { MediaTilePlaceholder(loading = false) },
+                onLoading = { tileState = TILE_LOADING },
+                onSuccess = { tileState = TILE_READY },
+                onError = { tileState = TILE_ERROR },
             )
             if (state != null) {
                 // Tapped, waiting for the stream.
@@ -1939,24 +2138,25 @@ private fun MediaThumbnail(
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(10.dp)
-    // The server reports the dimensions, so the tile can take its final shape before
-    // the bytes arrive — no blank bubble, and no reflow once the image lands. Without
-    // them, fall back to a minimum height so the placeholder still has a box to fill.
-    var mod =
+    val mod =
         if (media.width > 0 && media.height > 0) {
-            Modifier.width(240.dp).aspectRatio(media.width.toFloat() / media.height)
+            Modifier.width(240.dp).aspectRatio(media.width.toFloat() / media.height).clip(shape)
         } else {
-            Modifier.width(240.dp).heightIn(min = 140.dp, max = 320.dp)
+            Modifier.width(240.dp).heightIn(min = 140.dp, max = 320.dp).clip(shape)
         }
-    mod = mod.clip(shape)
-    Box(modifier = Modifier.clickable(onClick = onClick), contentAlignment = Alignment.Center) {
-        SubcomposeAsyncImage(
+    var tileState by remember(media.url) { mutableIntStateOf(TILE_LOADING) }
+    Box(modifier = mod.clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        if (tileState != TILE_READY) {
+            MediaTilePlaceholder(loading = tileState == TILE_LOADING)
+        }
+        AsyncImage(
             model = media.url,
             contentDescription = if (media.type == MediaType.VIDEO) "Видео" else "Фото",
             contentScale = ContentScale.Crop,
-            modifier = mod,
-            loading = { MediaTilePlaceholder(loading = true) },
-            error = { MediaTilePlaceholder(loading = false) },
+            modifier = Modifier.matchParentSize(),
+            onLoading = { tileState = TILE_LOADING },
+            onSuccess = { tileState = TILE_READY },
+            onError = { tileState = TILE_ERROR },
         )
         if (media.type == MediaType.VIDEO) {
             Box(
@@ -2060,7 +2260,7 @@ internal fun MediaViewerOverlay(
 
 @Composable
 private fun ZoomableImage(url: String) {
-    var scale by remember { mutableStateOf(1f) }
+    var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     AsyncImage(
         model = url,
@@ -2069,8 +2269,12 @@ private fun ZoomableImage(url: String) {
         modifier =
             Modifier
                 .fillMaxSize()
-                .graphicsLayer(scaleX = scale, scaleY = scale, translationX = offset.x, translationY = offset.y)
-                .pointerInput(Unit) {
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                }.pointerInput(Unit) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         scale = (scale * zoom).coerceIn(1f, 5f)
                         offset += pan

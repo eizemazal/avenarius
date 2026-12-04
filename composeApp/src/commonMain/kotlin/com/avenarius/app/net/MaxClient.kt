@@ -45,6 +45,8 @@ import io.ktor.utils.io.readRemaining
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.first
@@ -702,7 +704,21 @@ private fun contentTypeOf(mime: String): ContentType =
  * and desktop clients; only [TlsSocket] differs per platform.
  */
 
-class MaxClient : MaxApi {
+internal fun defaultMaxHttpClient(): HttpClient =
+    HttpClient {
+        install(HttpTimeout) {
+            connectTimeoutMillis = 30_000
+            socketTimeoutMillis = 60_000
+            requestTimeoutMillis = 60_000
+        }
+    }
+
+class MaxClient(
+    private val transport: PacketTransport = MobileTransport(),
+    httpFactory: () -> HttpClient = ::defaultMaxHttpClient,
+    private val attachReadyTimeoutMs: Long = 60_000L,
+    private val maxBufferedUploadBytes: Int = MAX_BUFFERED_UPLOAD_BYTES,
+) : MaxApi {
     companion object {
         // Mirrors the official Android client / rumax. appVersion + buildNumber are
         // taken from the current MAX.apk and gated by the server ("Приложение устарело"
@@ -808,20 +824,11 @@ class MaxClient : MaxApi {
         private const val OP_VIDEO_CHAT_HANGUP = 167 // end/decline a call on the Max socket
     }
 
-    private val transport = MobileTransport()
     private val scope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
 
     // Plain HTTP client for media upload/download (separate from the raw-socket
     // protocol transport). Uses the platform Ktor engine (OkHttp on Android).
-    private val http by lazy {
-        HttpClient {
-            install(HttpTimeout) {
-                connectTimeoutMillis = 30_000
-                socketTimeoutMillis = 60_000
-                requestTimeoutMillis = 60_000
-            }
-        }
-    }
+    private val http by lazy(httpFactory)
 
     /** Temporary token from START_AUTH / a 2FA challenge, needed for the next step. */
     private var authToken: String? = null
@@ -1856,9 +1863,17 @@ class MaxClient : MaxApi {
         val myId = freq.maxByOrNull { it.value }?.key ?: 0L
         this.myId = myId // parseChat resolves dialog partners against this
 
-        // Names for the id->name map (dialog titles) and the Contacts page: fetch the
-        // dialog partners (and ourselves, for the account card) by id.
-        val fetched = fetchContactsByIds((dialogParticipantIds.flatten() + myId).distinct().filter { it != 0L })
+        // Names for the id->name map (dialog titles) and the Contacts page, plus initial
+        // online presence for dialog partners — multiplexed concurrently over the transport
+        // so sync saves a full network round-trip on startup and reconnect.
+        val participantIds = (dialogParticipantIds.flatten() + myId).distinct().filter { it != 0L }
+        val partnerIds = participantIds.filter { it != myId }
+        val (fetched, fetchedPresence) =
+            coroutineScope {
+                val contactsDeferred = async { fetchContactsByIds(participantIds) }
+                val presenceDeferred = async { fetchPresence(partnerIds) }
+                contactsDeferred.await() to presenceDeferred.await()
+            }
         val names = fetched.associate { it.id to it.name }.toMutableMap()
         val me = fetched.firstOrNull { it.id == myId }
         val account =
@@ -1880,9 +1895,7 @@ class MaxClient : MaxApi {
 
         // presence = {userId: {seen: <unixSec>, status: <int>}} — a user is online
         // when a `status` field is present (offline entries carry only `seen`).
-        // Newer servers no longer put presence in the login reply; ask for the people we
-        // talk to explicitly (this also subscribes us to their NOTIF_PRESENCE pushes).
-        val presence = presenceIn(payload["presence"]) + fetchPresence(contactsList.map { it.id })
+        val presence = presenceIn(payload["presence"]) + fetchedPresence
         val online = presence.filterValues { it.online }.keys
 
         // The server returns a (possibly rolled) login token here — persist it.
@@ -2235,7 +2248,7 @@ class MaxClient : MaxApi {
         val response = putContent(url, fileName, mime, content, onProgress)
         if (!response.status.isSuccess()) error("Загрузка видео не удалась (${response.status.value})")
         // 3) Wait for the server to finish processing (NOTIF_ATTACH with our videoId).
-        withTimeoutOrNull(60_000) { videoReadyFlow.first { it == videoId } }
+        withTimeoutOrNull(attachReadyTimeoutMs) { videoReadyFlow.first { it == videoId } }
             ?: error("Видео не было обработано сервером вовремя")
         return OutAttach.Video(videoId, token)
     }
@@ -2292,9 +2305,9 @@ class MaxClient : MaxApi {
                 val buffered =
                     content
                         .openChannel()
-                        .readRemaining(MAX_BUFFERED_UPLOAD_BYTES + 1L)
+                        .readRemaining(maxBufferedUploadBytes + 1L)
                         .readByteArray()
-                if (buffered.size > MAX_BUFFERED_UPLOAD_BYTES) {
+                if (buffered.size > maxBufferedUploadBytes) {
                     error("Файл слишком большой для отправки")
                 }
                 ByteArrayContent(buffered, contentTypeOf(mime))
@@ -2382,7 +2395,7 @@ class MaxClient : MaxApi {
         val fileId = info["fileId"]?.jsonPrimitive?.longOrNullSafe() ?: error("Сервер не вернул fileId")
         val response = putContent(url, fileName, mime, content, onProgress)
         if (!response.status.isSuccess()) error("Загрузка файла не удалась (${response.status.value})")
-        withTimeoutOrNull(60_000) { fileReadyFlow.first { it == fileId } }
+        withTimeoutOrNull(attachReadyTimeoutMs) { fileReadyFlow.first { it == fileId } }
             ?: error("Файл не был обработан сервером вовремя")
         return OutAttach.File(fileId)
     }

@@ -13,9 +13,11 @@ import java.util.Properties
  * [AppStorage] backed by a plain properties file under the user's home dir.
  * This is the desktop counterpart of AndroidStorage.
  */
-class DesktopStorage : AppStorage {
-    private val file = File(System.getProperty("user.home"), ".avenarius/prefs.properties")
-    private val blobDir = File(System.getProperty("user.home"), ".avenarius/blobs")
+class DesktopStorage(
+    baseDir: File = File(System.getProperty("user.home"), ".avenarius"),
+) : AppStorage {
+    private val file = File(baseDir, "prefs.properties")
+    private val blobDir = File(baseDir, "blobs")
     private val props = Properties()
 
     init {

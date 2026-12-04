@@ -11,11 +11,13 @@ import java.io.File
  * only in which directory they hand over.
  */
 
+private val SAFE_BLOB_NAME_REGEX = Regex("[^A-Za-z0-9_.-]")
+
 /** Blob names come from us, but a stray separator must never escape the directory. */
 private fun blobFile(
     dir: File,
     name: String,
-): File = File(dir, name.replace(Regex("[^A-Za-z0-9_.-]"), "_"))
+): File = File(dir, name.replace(SAFE_BLOB_NAME_REGEX, "_"))
 
 internal fun readBlobFile(
     dir: File,
