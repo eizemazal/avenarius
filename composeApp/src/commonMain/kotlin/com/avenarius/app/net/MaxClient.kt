@@ -1810,7 +1810,7 @@ class MaxClient : MaxApi {
             transport.request(
                 OP_SYNC,
                 buildJsonObject {
-                    put("interactive", true)
+                    put("interactive", !GhostMode.enabled)
                     put("token", token)
                     put("chatsSync", 0)
                     put("contactsSync", 0)

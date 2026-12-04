@@ -985,7 +985,7 @@ private fun SettingsTab(
                             onClick = {
                                 ghost = !ghost
                                 com.avenarius.app.net.GhostMode.enabled = ghost
-                                onUpdatePrivacy(privacy.copy(showReadMarks = !ghost))
+                                onUpdatePrivacy(privacy.copy(showReadMarks = !ghost, hideOnline = ghost))
                             },
                         )
                     }
