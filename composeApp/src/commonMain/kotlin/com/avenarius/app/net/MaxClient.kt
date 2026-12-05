@@ -68,6 +68,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
+import kotlin.concurrent.Volatile
 
 /** A server push that [messageIds] were deleted in [chatId] (NOTIF_MSG_DELETE). */
 data class MessageDeletion(

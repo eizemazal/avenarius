@@ -1,5 +1,7 @@
 package com.avenarius.app.net
 
+import kotlin.concurrent.Volatile
+
 object GhostMode {
     @Volatile
     var enabled: Boolean = true
