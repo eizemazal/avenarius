@@ -31,6 +31,14 @@ kotlin {
     // ----- Desktop target (JVM) — reuses everything in commonMain -----
     jvm("desktop")
 
+    // ----- iOS targets (build on macOS only; skipped on Linux/Termux) -----
+    listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
+        target.binaries.framework {
+            baseName = "ComposeApp"
+            isStatic = true
+        }
+    }
+
     sourceSets {
         val desktopMain by getting
 
@@ -88,6 +96,10 @@ kotlin {
             // WebRTC media stack for voice/video calls (standard Google WebRTC,
             // BSD-licensed — NOT VK's binaries). Native .so per ABI.
             implementation(libs.stream.webrtc.android)
+        }
+
+        iosMain.dependencies {
+            implementation(libs.ktor.client.darwin) // Ktor engine for iOS
         }
 
         desktopMain.dependencies {
