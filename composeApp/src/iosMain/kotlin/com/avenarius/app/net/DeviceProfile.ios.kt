@@ -2,7 +2,7 @@ package com.avenarius.app.net
 
 import platform.Foundation.NSLocale
 import platform.Foundation.NSTimeZone
-import platform.Foundation.currentLocale
+import platform.Foundation.preferredLanguages
 import platform.Foundation.localTimeZone
 import kotlin.math.absoluteValue
 
@@ -30,7 +30,11 @@ private val PHONES =
 
 actual fun deviceProfile(deviceId: String): DeviceProfile {
     val phone = PHONES[(deviceId.hashCode().toLong().absoluteValue % PHONES.size).toInt()]
-    val lang = NSLocale.currentLocale.languageCode.ifBlank { "ru" }
+    val lang =
+        (NSLocale.preferredLanguages.firstOrNull() as? String)
+            ?.substringBefore('-')
+            ?.takeIf { it.isNotBlank() }
+            ?: "ru"
     return DeviceProfile(
         deviceName = phone.name,
         osVersion = "Android ${phone.android}",
