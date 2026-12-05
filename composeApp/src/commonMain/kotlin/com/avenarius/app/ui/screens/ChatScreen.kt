@@ -1,5 +1,11 @@
+@file:OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+
 package com.avenarius.app.ui.screens
 
+import com.avenarius.app.ui.delayUntilTomorrowNine
+import androidx.compose.foundation.combinedClickable
+
+import androidx.compose.ui.draw.alpha
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -129,6 +135,7 @@ import com.avenarius.app.ui.lastSeenText
 import com.avenarius.app.ui.nowMillis
 import com.avenarius.app.ui.rememberCameraPhotoLauncher
 import com.avenarius.app.ui.rememberCameraVideoLauncher
+import com.avenarius.app.ui.rememberVideoNoteLauncher
 import com.avenarius.app.ui.rememberFilePickLauncher
 import com.avenarius.app.ui.rememberPhotoPickLauncher
 import com.avenarius.app.ui.rememberVoiceRecorder
@@ -171,6 +178,7 @@ internal fun ChatScreen(
     onToggleMute: () -> Unit,
     onDraftChange: (String) -> Unit,
     onSend: (String) -> Unit,
+    onSendLater: (String, Long) -> Unit = { _, _ -> },
     onSendMedia: (List<PickedMedia>, String) -> Unit,
     onStagedConsumed: () -> Unit,
     onMediaClick: (MediaAttach, String?) -> Unit,
@@ -233,7 +241,7 @@ internal fun ChatScreen(
     val pickFromGallery = rememberPhotoPickLauncher { pending = pending + it }
     val takePhoto = rememberCameraPhotoLauncher { pending = pending + it }
     val takeVideo = rememberCameraVideoLauncher { pending = pending + it }
-    val recordVideoNote = rememberCameraVideoLauncher { onSendVideoNote(it) }
+    val recordVideoNote = rememberVideoNoteLauncher { onSendVideoNote(it) }
     val pickFile = rememberFilePickLauncher { pending = pending + it }
     var attachMenu by remember { mutableStateOf(false) }
     // Voice recording: tap the mic to start, then send or discard. Deliberately not
@@ -586,6 +594,7 @@ internal fun ChatScreen(
                                 )
                             }
                         }
+                        var showSchedule by remember { mutableStateOf(false) }
                         Box(
                             Modifier
                                 .size(if (voiceRecordingSupported && !recording && !canSend) 0.dp else 40.dp)
@@ -598,11 +607,11 @@ internal fun ChatScreen(
                                     },
                                 ).then(
                                     if (canSend) {
-                                        Modifier.clickable {
+                                        Modifier.combinedClickable(onLongClick = { showSchedule = true }) {
                                             if (recording) {
                                                 // Hands the take to onRecorded, which sends it.
                                                 recorder.stop()
-                                                return@clickable
+                                                return@combinedClickable
                                             }
                                             val target = editing
                                             when {
@@ -630,6 +639,35 @@ internal fun ChatScreen(
                                 ),
                             contentAlignment = Alignment.Center,
                         ) {
+                            DropdownMenu(expanded = showSchedule, onDismissRequest = { showSchedule = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Через 15 минут") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, 15 * 60_000L)
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Через 1 час") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, 60 * 60_000L)
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Завтра в 9:00") },
+                                    onClick = {
+                                        showSchedule = false
+                                        onSendLater(draft, delayUntilTomorrowNine())
+                                        draft = ""
+                                        onDraftChange("")
+                                    },
+                                )
+                            }
                             if (sendingAttachment) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(20.dp),
@@ -1001,15 +1039,15 @@ private fun MessageRow(
             val bg =
                 when {
                     bareVideoNote -> Color.Transparent
-                    isMine -> MaterialTheme.colorScheme.primaryContainer
-                    else -> incomingBubbleColor()
+                    isMine -> MaterialTheme.colorScheme.primary.copy(alpha = 0.9f)
+                    else -> incomingBubbleColor().copy(alpha = 0.6f)
                 }
             // Without a bubble behind it, the footer sits on the chat background, so it
             // can't use the on-bubble colour.
             val fg =
                 when {
                     bareVideoNote -> MaterialTheme.colorScheme.onSurfaceVariant
-                    isMine -> MaterialTheme.colorScheme.onPrimaryContainer
+                    isMine -> MaterialTheme.colorScheme.onPrimary
                     else -> MaterialTheme.colorScheme.onSurface
                 }
             // Messages in a run hug each other: the sender-side corners are tight, the first
@@ -1023,11 +1061,19 @@ private fun MessageRow(
                     RoundedCornerShape(topStart = if (startsRun) big else tight, topEnd = big, bottomEnd = big, bottomStart = tight)
                 }
             Column(horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
+                if (msg.deletedByPeer) {
+                    androidx.compose.material3.Text(
+                        "удалено собеседником",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Box(
                     Modifier
                         .widthIn(max = maxWidth)
                         .then(if (bareVideoNote) Modifier else Modifier.shadow(0.5.dp, bubbleShape))
                         .clip(bubbleShape)
+                        .then(if (msg.deletedByPeer) Modifier.alpha(0.5f) else Modifier)
                         .background(bg)
                         .clickable(onClick = onClick)
                         .padding(

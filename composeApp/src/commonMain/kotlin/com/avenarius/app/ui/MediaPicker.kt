@@ -19,6 +19,9 @@ expect fun rememberCameraPhotoLauncher(onPicked: (PickedMedia) -> Unit): () -> U
 @Composable
 expect fun rememberCameraVideoLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit
 
+@Composable
+expect fun rememberVideoNoteLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit
+
 /** Launcher that picks an arbitrary file (any MIME type). Desktop is a stub. */
 @Composable
 expect fun rememberFilePickLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit

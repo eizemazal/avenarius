@@ -1217,6 +1217,7 @@ class MaxClient : MaxApi {
     }
 
     override suspend fun sendTyping(chatId: Long) {
+        if (GhostMode.enabled) return
         // Fire-and-forget like the official client; a reply, if any, is just ignored.
         runCatching { transport.notify(OP_MSG_TYPING, buildJsonObject { put("chatId", chatId) }) }
     }
@@ -1809,7 +1810,7 @@ class MaxClient : MaxApi {
             transport.request(
                 OP_SYNC,
                 buildJsonObject {
-                    put("interactive", true)
+                    put("interactive", !GhostMode.enabled)
                     put("token", token)
                     put("chatsSync", 0)
                     put("contactsSync", 0)
@@ -2855,6 +2856,7 @@ class MaxClient : MaxApi {
         messageId: String,
         mark: Long,
     ) {
+        if (GhostMode.enabled) return
         // The server expects messageId as a NUMBER; sending it as a string makes
         // the server reply with an error AND drop the connection.
         val mid = messageId.toLongOrNull() ?: return

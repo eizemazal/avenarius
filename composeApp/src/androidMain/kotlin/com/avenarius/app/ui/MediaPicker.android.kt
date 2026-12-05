@@ -303,3 +303,21 @@ private fun queryDisplayName(
     resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
         if (c.moveToFirst()) c.getString(c.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
     }
+
+/** Round video-message recorder: in-app circular camera ([VideoNoteActivity]). */
+@Composable
+actual fun rememberVideoNoteLauncher(onPicked: (PickedMedia) -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val launcher =
+        rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val uri = result.data?.data
+            if (result.resultCode == android.app.Activity.RESULT_OK && uri != null) {
+                deliver(scope, context, uri, "video/mp4", "videonote.mp4", PickedKind.VIDEO, onPicked)
+            }
+        }
+    return {
+        val uri = newMediaUri(context, ".mp4")
+        launcher.launch(android.content.Intent(context, com.avenarius.app.VideoNoteActivity::class.java).setData(uri))
+    }
+}

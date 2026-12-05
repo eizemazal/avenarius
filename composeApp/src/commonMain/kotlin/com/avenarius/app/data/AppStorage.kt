@@ -53,6 +53,16 @@ class Prefs(
         get() = storage.getString(KEY_USER_ID)?.toLongOrNull()
         set(value) = storage.putString(KEY_USER_ID, value?.toString())
 
+    init {
+        com.avenarius.app.ui.CallHistory.attach(storage)
+        com.avenarius.app.ui.AppLock.attach(storage)
+        com.avenarius.app.ui.GlassPrefs.attach(storage)
+        com.avenarius.app.net.GhostMode.enabled = storage.getString(KEY_GHOST) != "0"
+        com.avenarius.app.net.GhostMode.onChange = { on ->
+            storage.putString(KEY_GHOST, if (on) "1" else "0")
+        }
+    }
+
     /** Theme preference: "system" (default), "dark" or "light". Survives logout. */
     var theme: String
         get() = storage.getString(KEY_THEME) ?: "system"
@@ -121,6 +131,7 @@ class Prefs(
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_MT_INSTANCE = "mt_instance"
         private const val KEY_THEME = "theme"
+        private const val KEY_GHOST = "ghost_mode"
     }
 }
 

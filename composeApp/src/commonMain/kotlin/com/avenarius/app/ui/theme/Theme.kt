@@ -169,7 +169,17 @@ internal fun AvenariusTheme(
 ) {
     val base = LocalDensity.current
     CompositionLocalProvider(LocalDensity provides Density(base.density * uiScale, base.fontScale * fontScale)) {
-        MaterialTheme(colorScheme = appColorScheme(dark, accent), content = content)
+        val scheme = appColorScheme(dark, accent)
+        val graphite =
+            scheme.copy(
+                background = Color.Black,
+                surface = Color.Black,
+                surfaceContainerLow = Color(0xFF101012),
+                surfaceContainer = Color(0xFF18181B),
+                surfaceContainerHigh = Color(0xFF212125),
+                surfaceContainerHighest = Color(0xFF2B2B30),
+            )
+        MaterialTheme(colorScheme = if (dark) graphite else scheme, content = content)
     }
 }
 

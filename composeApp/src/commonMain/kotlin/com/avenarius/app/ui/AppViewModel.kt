@@ -117,6 +117,22 @@ enum class TwoFaStep {
     DONE_REMOVED,
 }
 
+/** One "Отправить позже" entry: a message queued to send automatically at [dueAt]. */
+data class ScheduledSend(
+    val chatId: Long,
+    val text: String,
+    val dueAt: Long,
+    val cid: Long,
+)
+
+@OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+private fun String.encodeScheduledText(): String =
+    kotlin.io.encoding.Base64.encode(this.encodeToByteArray())
+
+@OptIn(kotlin.io.encoding.ExperimentalEncodingApi::class)
+private fun String.decodeScheduledText(): String =
+    kotlin.io.encoding.Base64.decode(this).decodeToString()
+
 /** UI state of the 2FA settings flow ([Screen.TWOFA]). */
 data class TwoFaFlow(
     val step: TwoFaStep,
@@ -147,7 +163,7 @@ fun Screen.isSignedIn(): Boolean =
     }
 
 /** Bottom-navigation tabs on the main (CHATS) screen. */
-enum class Tab { CHATS, CONTACTS, SETTINGS }
+enum class Tab { CHATS, CALLS, CONTACTS, SETTINGS }
 
 /** Steps of restoring a forgotten login password at sign-in, as in the official client. */
 enum class RestoreStep { EMAIL_CODE, NEW_PASSWORD, HINT }
@@ -839,7 +855,82 @@ class AppViewModel(
     private val drafts: MutableMap<Long, String> by lazy { cache.drafts().toMutableMap() }
     private var draftFlushJob: Job? = null
 
+    // "Отправить позже": очередь сообщений, ждущих своего времени; хранится в
+    // Prefs, чтобы пережить перезапуск, и досылается фоновым циклом ниже — даже
+    // если чат (или всё приложение) уже закрыт, пока жив процесс.
+    private val scheduledSends: MutableList<ScheduledSend> = loadScheduledSends().toMutableList()
+
     init {
+        viewModelScope.launch {
+            while (isActive) {
+                flushDueScheduledSends()
+                delay(20_000)
+            }
+        }
+    }
+
+    /** Ставит [text] в очередь на отправку в текущий чат через [delayMillis]. */
+    fun sendMessageLater(text: String, delayMillis: Long) {
+        val chat = _state.value.currentChat ?: return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        scheduledSends.add(ScheduledSend(chat.id, trimmed, nowMillis() + delayMillis, nextCid()))
+        saveScheduledSends()
+    }
+
+    private suspend fun flushDueScheduledSends() {
+        val now = nowMillis()
+        val due = scheduledSends.filter { it.dueAt <= now }
+        if (due.isEmpty()) return
+        due.forEach { item ->
+            scheduledSends.remove(item)
+            runCatching { client.sendMessage(item.chatId, item.text, item.cid, null) }
+                .getOrNull()
+                ?.let { sent ->
+                    _state.update { s ->
+                        if (s.currentChat?.id == item.chatId && s.messages.none { it.id == sent.id }) {
+                            s.copy(messages = s.messages + sent)
+                        } else {
+                            s
+                        }
+                    }
+                }
+        }
+        saveScheduledSends()
+    }
+
+    private fun loadScheduledSends(): List<ScheduledSend> =
+        prefs.storage.getString(KEY_SCHEDULED_SENDS)
+            ?.split('|')
+            ?.mapNotNull { entry ->
+                val parts = entry.split(';')
+                if (parts.size != 4) return@mapNotNull null
+                runCatching {
+                    ScheduledSend(
+                        chatId = parts[0].toLong(),
+                        dueAt = parts[1].toLong(),
+                        cid = parts[2].toLong(),
+                        text = parts[3].decodeScheduledText(),
+                    )
+                }.getOrNull()
+            } ?: emptyList()
+
+    private fun saveScheduledSends() {
+        val encoded =
+            scheduledSends.joinToString("|") {
+                "${it.chatId};${it.dueAt};${it.cid};${it.text.encodeScheduledText()}"
+            }.ifEmpty { null }
+        prefs.storage.putString(KEY_SCHEDULED_SENDS, encoded)
+    }
+
+    init {
+        // Own profile link for the "my QR code" screen: refetched whenever the account changes.
+        viewModelScope.launch {
+            _state.map { it.account?.userId }.distinctUntilChanged().collect { id ->
+                OwnProfile.link =
+                    if (id == null) null else runCatching { client.fetchUser(id) }.getOrNull()?.link?.takeIf { it.isNotBlank() }?.let { maxProfileUrl(it) }
+            }
+        }
         // Mirror the call session's state into AppState for the call UI.
         viewModelScope.launch {
             callSession.state.collect { call ->
@@ -1070,7 +1161,7 @@ class AppViewModel(
                     if (s.currentChat?.id != d.chatId) {
                         s
                     } else {
-                        s.copy(messages = s.messages.filterNot { it.id != null && it.id in d.messageIds })
+                        s.copy(messages = s.messages.map { if (it.id != null && it.id in d.messageIds) it.copy(deletedByPeer = true) else it })
                     }
                 }
             }
@@ -3289,6 +3380,7 @@ class AppViewModel(
         // Offline demo account for Google Play review (no real server access).
         const val DEMO_PHONE = "+79990000000"
         const val DEMO_CODE = "00000"
+        const val KEY_SCHEDULED_SENDS = "scheduled_sends"
 
         // Phone-lookup rate limiting. Rapid findByPhone bursts read as number
         // enumeration to Max and can lock the account, so lookups are spaced out and

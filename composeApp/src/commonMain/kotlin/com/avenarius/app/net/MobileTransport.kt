@@ -107,7 +107,7 @@ class MobileTransport(
                 while (isActive) {
                     delay(intervalMs)
                     if (!connected) continue
-                    val ok = runCatching { request(1, buildJsonObject { put("interactive", true) }, timeoutMs = intervalMs) }.isSuccess
+                    val ok = runCatching { request(1, buildJsonObject { put("interactive", !GhostMode.enabled) }, timeoutMs = intervalMs) }.isSuccess
                     val sawTraffic = inboundFrames != inboundAtLastPing
                     inboundAtLastPing = inboundFrames
                     if (ok || sawTraffic) {

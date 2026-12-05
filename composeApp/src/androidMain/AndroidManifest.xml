@@ -76,6 +76,11 @@
 
         <!-- QR scanner (CameraX + ML Kit), pinned to portrait. -->
         <activity
+            android:name=".VideoNoteActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".QrScanActivity"
             android:exported="false"
             android:screenOrientation="portrait" />

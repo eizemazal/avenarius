@@ -102,6 +102,11 @@ fun App(viewModel: AppViewModel) {
             }
 
             Box(Modifier.fillMaxSize()) {
+                GlassBackground()
+                val splashVisible = androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(true) }
+                if (splashVisible.value) AttributionSplash(onDone = { splashVisible.value = false })
+                LockGate()
+                CallRecorder(state.call)
                 Column(Modifier.fillMaxSize()) {
                     // Thin "reconnecting" strip while we transparently re-establish the
                     // connection — shown over the chat list / open chat, never a bounce.
@@ -234,6 +239,7 @@ fun App(viewModel: AppViewModel) {
                                     onToggleMute = viewModel::toggleMuteCurrentChat,
                                     onDraftChange = viewModel::setDraft,
                                     onSend = viewModel::sendMessage,
+                                    onSendLater = viewModel::sendMessageLater,
                                     onSendMedia = viewModel::sendMedia,
                                     onStagedConsumed = viewModel::consumeStagedMedia,
                                     onMediaClick = viewModel::openMedia,
@@ -327,6 +333,7 @@ fun App(viewModel: AppViewModel) {
                     }
                 }
             }
+            ForkOverlays()
         }
     }
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.AppLinks
+import com.avenarius.app.ui.glass
 import com.avenarius.app.ui.components.openUriSafely
 import com.avenarius.app.ui.rememberAppReviewLauncher
 
@@ -58,6 +59,8 @@ internal fun AboutScreen(onBack: () -> Unit) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(8.dp))
+            val legalUri = LocalUriHandler.current
+            LegalNotice(onOpen = { url -> runCatching { legalUri.openUri(url) } })
             Text(
                 "Неофициальный клиент Max с открытым исходным кодом. Без рекламы и трекеров. " +
                     "Если приложение вам полезно, поддержите проект:",
@@ -106,4 +109,51 @@ private fun SupportLink(
             textAlign = TextAlign.Center,
         )
     }
+}
+
+
+@Composable
+private fun LegalNotice(onOpen: (String) -> Unit) {
+    val dim = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.fillMaxWidth().glass().padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("Лицензия и авторство", style = MaterialTheme.typography.titleMedium)
+        Text(
+            "Неофициальный клиент. Не связан с владельцами сервиса Max и не одобрен ими; «Max» — товарный знак его правообладателей.",
+            style = MaterialTheme.typography.bodySmall,
+            color = dim,
+        )
+        Text(
+            "Основано на проекте Avenarius. Авторские права на оригинальный код принадлежат его авторам.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "Изменено: Andrui-youtuber, декабрь 2026 (режим «Призрак», сохранение удалённых сообщений, новый интерфейс и другое).",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "Это свободное ПО: вы можете использовать, изменять и распространять его на условиях GNU General Public License версии 3.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        Text(
+            "ПРОГРАММА ПОСТАВЛЯЕТСЯ БЕЗ КАКИХ-ЛИБО ГАРАНТИЙ в пределах, допустимых законом.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        LegalLink("Исходный код этой версии", "https://github.com/Andrui-youtuber/avenarius", onOpen)
+        LegalLink("Оригинальный проект Avenarius", "https://github.com/eizemazal/avenarius", onOpen)
+        LegalLink("Текст лицензии GPLv3", "https://www.gnu.org/licenses/gpl-3.0.html", onOpen)
+    }
+}
+
+@Composable
+private fun LegalLink(label: String, url: String, onOpen: (String) -> Unit) {
+    Text(
+        label,
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.primary,
+        textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline,
+        modifier = Modifier.clickable { onOpen(url) }.padding(vertical = 4.dp),
+    )
 }

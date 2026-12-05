@@ -31,6 +31,14 @@ kotlin {
     // ----- Desktop target (JVM) — reuses everything in commonMain -----
     jvm("desktop")
 
+    // ----- iOS targets (build on macOS only; skipped on Linux/Termux) -----
+    listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
+        target.binaries.framework {
+            baseName = "ComposeApp"
+            isStatic = true
+        }
+    }
+
     sourceSets {
         val desktopMain by getting
 
@@ -69,6 +77,8 @@ kotlin {
         }
 
         androidMain.dependencies {
+            implementation("androidx.work:work-runtime-ktx:2.9.1")
+            implementation("androidx.webkit:webkit:1.12.1")
             implementation(compose.preview)
             implementation(libs.androidx.activity.compose)
             implementation(libs.ktor.client.okhttp) // Ktor engine for Android
@@ -81,10 +91,15 @@ kotlin {
             implementation(libs.androidx.camera.camera2)
             implementation(libs.androidx.camera.lifecycle)
             implementation(libs.androidx.camera.view)
+            implementation(libs.androidx.camera.video)
             implementation(libs.mlkit.barcode.scanning)
             // WebRTC media stack for voice/video calls (standard Google WebRTC,
             // BSD-licensed — NOT VK's binaries). Native .so per ABI.
             implementation(libs.stream.webrtc.android)
+        }
+
+        iosMain.dependencies {
+            implementation(libs.ktor.client.darwin) // Ktor engine for iOS
         }
 
         desktopMain.dependencies {

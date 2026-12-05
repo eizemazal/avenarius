@@ -1,5 +1,6 @@
 package com.avenarius.app.ui.screens
 
+import com.avenarius.app.ui.glass
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -50,6 +51,13 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import com.avenarius.app.ui.liquidGlass
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.animation.animateContentSize
+import com.avenarius.app.ui.AppLock
+import com.avenarius.app.ui.PinSetupDialog
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
@@ -368,43 +376,42 @@ internal fun MainScreen(
         )
     }
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
-            if (state.tab == Tab.CHATS && searchActive) {
-                val focusRequester = remember { FocusRequester() }
-                LaunchedEffect(Unit) { focusRequester.requestFocus() }
-                TopAppBar(
-                    navigationIcon = {
-                        IconButton(onClick = {
-                            searchActive = false
-                            chatQuery = ""
-                        }) {
-                            Icon(AppIcons.Back, contentDescription = "Закрыть поиск")
-                        }
-                    },
-                    title = {
-                        TextField(
-                            value = chatQuery,
-                            onValueChange = { chatQuery = it },
-                            singleLine = true,
-                            placeholder = { Text("Поиск") },
-                            colors =
-                                TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent,
-                                ),
-                            modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
-                        )
-                    },
-                )
-            } else {
+            if (state.tab == Tab.CHATS) {
+                Column(Modifier.statusBarsPadding().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp)) {
+                    Text("Avenarius", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(12.dp))
+                    TextField(
+                        value = chatQuery,
+                        onValueChange = { chatQuery = it },
+                        singleLine = true,
+                        placeholder = { Text("Поиск") },
+                        leadingIcon = { Icon(AppIcons.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (chatQuery.isNotEmpty()) {
+                                IconButton(onClick = { chatQuery = "" }) { Icon(AppIcons.Close, contentDescription = "Очистить") }
+                            }
+                        },
+                        shape = CircleShape,
+                        colors =
+                            TextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                            ),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else if (state.tab != Tab.SETTINGS) {
                 TopAppBar(
                     title = {
                         Text(
                             when (state.tab) {
                                 Tab.CHATS -> "Чаты"
                                 Tab.CONTACTS -> "Контакты"
+                                Tab.CALLS -> "Звонки"
                                 Tab.SETTINGS -> "Настройки"
                             },
                         )
@@ -420,43 +427,22 @@ internal fun MainScreen(
             }
         },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = state.tab == Tab.CHATS,
-                    onClick = { vm.selectTab(Tab.CHATS) },
-                    icon = {
-                        Icon(if (state.tab == Tab.CHATS) AppIcons.ChatsSelected else AppIcons.Chats, contentDescription = null)
-                    },
-                    label = { Text("Чаты") },
-                )
-                NavigationBarItem(
-                    selected = state.tab == Tab.CONTACTS,
-                    onClick = { vm.selectTab(Tab.CONTACTS) },
-                    icon = {
-                        Icon(if (state.tab == Tab.CONTACTS) AppIcons.ContactsSelected else AppIcons.Contacts, contentDescription = null)
-                    },
-                    label = { Text("Контакты") },
-                )
-                NavigationBarItem(
-                    selected = state.tab == Tab.SETTINGS,
-                    onClick = { vm.selectTab(Tab.SETTINGS) },
-                    icon = {
-                        Icon(if (state.tab == Tab.SETTINGS) AppIcons.SettingsSelected else AppIcons.Settings, contentDescription = null)
-                    },
-                    label = { Text("Настройки") },
-                )
-            }
+            Dock(state.tab, vm::selectTab)
         },
         floatingActionButton = {
             if (state.tab == Tab.CHATS) {
-                FloatingActionButton(onClick = { showNewChat = true }) {
+                FloatingActionButton(
+                    onClick = { showNewChat = true },
+                    shape = CircleShape,
+                    containerColor = Color(0xFF3A3A3F),
+                ) {
                     Icon(AppIcons.Edit, contentDescription = "Новый чат")
                 }
             }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding).tabFade(state.tab)) {
             when (state.tab) {
                 Tab.CHATS ->
                     ChatsTab(
@@ -470,7 +456,7 @@ internal fun MainScreen(
                             state.typing.keys
                                 .mapNotNull { id -> state.typingText(id, state.contacts)?.let { id to it } }
                                 .toMap(),
-                        query = if (searchActive) chatQuery else "",
+                        query = chatQuery,
                         isRefreshing = state.refreshing,
                         onRefresh = vm::refresh,
                         onOpenChat = vm::openChat,
@@ -483,6 +469,7 @@ internal fun MainScreen(
                         onRateLater = vm::rateLater,
                         onRateNever = vm::rateNever,
                     )
+                Tab.CALLS -> CallsTab(state, vm)
                 Tab.CONTACTS -> ContactsTab(state.contactsList, state.onlineUsers, vm::openUser)
                 Tab.SETTINGS ->
                     SettingsTab(
@@ -754,43 +741,27 @@ private fun ChatFilterRow(
     selected: ChatFilter,
     onSelect: (ChatFilter) -> Unit,
 ) {
-    PrimaryScrollableTabRow(selectedTabIndex = selected.ordinal, edgePadding = 8.dp) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         ChatFilter.entries.forEach { f ->
             val active = f == selected
             val unread = chats.count { f.matches(it) && it.unreadCount > 0 && !it.muted }
-            Tab(
-                selected = active,
-                onClick = { onSelect(f) },
-                selectedContentColor = MaterialTheme.colorScheme.primary,
-                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                text = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            f.label,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        )
-                        if (unread > 0) {
-                            Spacer(Modifier.width(6.dp))
-                            Box(
-                                Modifier
-                                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
-                                    .clip(CircleShape)
-                                    .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
-                                    .padding(horizontal = 5.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    if (unread > 99) "99+" else "$unread",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.surface,
-                                )
-                            }
-                        }
-                    }
-                },
+            val fill by androidx.compose.animation.animateColorAsState(
+                if (active) Color(0xFF3A3A3F) else MaterialTheme.colorScheme.surfaceContainer,
             )
+            Box(
+                Modifier.weight(1f).height(44.dp).clip(CircleShape).background(fill).clickable { onSelect(f) },
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    f.label + if (unread > 0) "  " + (if (unread > 99) "99+" else "$unread") else "",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -912,26 +883,54 @@ private fun SettingsTab(
             // and a single total made the number look implausibly small.
             else -> "Изображения ${formatBytes(imageCacheBytes)} · данные ${formatBytes(dataCacheBytes)}"
         }
+    val settingsScroll = rememberScrollState()
+    var pull by remember { mutableStateOf(0f) }
+    val pullMax = with(androidx.compose.ui.platform.LocalDensity.current) { 180.dp.toPx() }
+    val pullConnection = remember(pullMax) {
+        object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
+            override fun onPreScroll(
+                available: androidx.compose.ui.geometry.Offset,
+                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+            ): androidx.compose.ui.geometry.Offset {
+                if (pull > 0f && available.y < 0f) {
+                    val d = maxOf(available.y, -pull)
+                    pull += d
+                    return androidx.compose.ui.geometry.Offset(0f, d)
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: androidx.compose.ui.geometry.Offset,
+                available: androidx.compose.ui.geometry.Offset,
+                source: androidx.compose.ui.input.nestedscroll.NestedScrollSource,
+            ): androidx.compose.ui.geometry.Offset {
+                if (available.y > 0f) {
+                    pull += minOf(available.y * 0.6f, pullMax - pull)
+                    return androidx.compose.ui.geometry.Offset(0f, available.y)
+                }
+                return androidx.compose.ui.geometry.Offset.Zero
+            }
+
+            override suspend fun onPostFling(
+                consumed: androidx.compose.ui.unit.Velocity,
+                available: androidx.compose.ui.unit.Velocity,
+            ): androidx.compose.ui.unit.Velocity {
+                if (pull > 0f) {
+                    val target = if (pull > pullMax * 0.45f) pullMax else 0f
+                    androidx.compose.animation.core.animate(pull, target) { v, _ -> pull = v }
+                }
+                return androidx.compose.ui.unit.Velocity.Zero
+            }
+        }
+    }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+        Modifier.fillMaxSize().nestedScroll(pullConnection).verticalScroll(settingsScroll).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
+        ProfileCover(account, onEdit = onOpenProfile, onQr = if (qrScanSupported && !demoMode) ({ scanWebLogin() }) else null, scroll = { settingsScroll.value }, pull = { pull })
         SettingsCard {
-            Row(
-                Modifier.fillMaxWidth().clickableRow(onOpenProfile).padding(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Avatar(account?.firstName ?: "Я", account?.avatarUrl, 64.dp)
-                Spacer(Modifier.width(16.dp))
-                Column {
-                    Text(
-                        listOfNotNull(account?.firstName, account?.lastName).joinToString(" ").ifBlank { "Профиль" },
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text("Открыть профиль", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-                }
-            }
+            SettingsRow(AppIcons.Info, tile(0f), "Info", "Авторы, лицензия, исходный код", onClick = onOpenAbout)
         }
 
         if (!demoMode) {
@@ -956,35 +955,66 @@ private fun SettingsTab(
         }
 
         if (!demoMode && privacy != null) {
-            SettingsCard("Конфиденциальность") {
-                PrivacyChoiceRow(AppIcons.Search, 0f, "Кто может найти меня по номеру", privacy.searchByPhone) {
-                    onUpdatePrivacy(privacy.copy(searchByPhone = it))
+            SettingsCard {
+                var privacyOpen by remember { mutableStateOf(false) }
+                Column(Modifier.animateContentSize()) {
+                    SettingsRow(
+                        AppIcons.HideOnline,
+                        tile(-90f),
+                        "Конфиденциальность",
+                        if (privacyOpen) "Нажмите, чтобы свернуть ▲" else "Нажмите, чтобы открыть ▼",
+                        onClick = { privacyOpen = !privacyOpen },
+                    )
+                    if (privacyOpen) {
+                        PrivacyChoiceRow(AppIcons.Search, 0f, "Кто может найти меня по номеру", privacy.searchByPhone) {
+                            onUpdatePrivacy(privacy.copy(searchByPhone = it))
+                        }
+                        PrivacyChoiceRow(AppIcons.Call, 120f, "Кто может мне звонить", privacy.incomingCall) {
+                            onUpdatePrivacy(privacy.copy(incomingCall = it))
+                        }
+                        PrivacyChoiceRow(AppIcons.Contacts, 240f, "Кто может приглашать в чаты", privacy.chatsInvite) {
+                            onUpdatePrivacy(privacy.copy(chatsInvite = it))
+                        }
+                        var ghost by remember { mutableStateOf(com.avenarius.app.net.GhostMode.enabled) }
+                        SettingsRow(
+                            AppIcons.Read,
+                            tile(90f),
+                            "Призрак",
+                            "Не отправлять «печатает» и отметки о прочтении",
+                            checked = ghost,
+                            onClick = {
+                                ghost = !ghost
+                                com.avenarius.app.net.GhostMode.enabled = ghost
+                                onUpdatePrivacy(privacy.copy(showReadMarks = !ghost, hideOnline = ghost))
+                            },
+                        )
+                    }
                 }
-                PrivacyChoiceRow(AppIcons.Call, 120f, "Кто может мне звонить", privacy.incomingCall) {
-                    onUpdatePrivacy(privacy.copy(incomingCall = it))
-                }
-                PrivacyChoiceRow(AppIcons.Contacts, 240f, "Кто может приглашать в чаты", privacy.chatsInvite) {
-                    onUpdatePrivacy(privacy.copy(chatsInvite = it))
-                }
-                SettingsRow(
-                    AppIcons.HideOnline,
-                    tile(-90f),
-                    "Скрывать статус «в сети»",
-                    checked = privacy.hideOnline,
-                    onClick = { onUpdatePrivacy(privacy.copy(hideOnline = !privacy.hideOnline)) },
-                )
-                SettingsRow(
-                    AppIcons.Read,
-                    tile(90f),
-                    "Отметки о прочтении",
-                    "Собеседники видят, что вы прочитали сообщение",
-                    checked = privacy.showReadMarks,
-                    onClick = { onUpdatePrivacy(privacy.copy(showReadMarks = !privacy.showReadMarks)) },
-                )
             }
         }
 
-        SettingsCard("Оформление") {
+        SettingsCard("Безопасность") {
+            var pinSetup by remember { mutableStateOf(false) }
+            SettingsRow(
+                AppIcons.HideOnline,
+                tile(180f),
+                "Код-пароль на вход",
+                "4 цифры при открытии приложения",
+                checked = AppLock.enabled,
+                onClick = { if (AppLock.enabled) AppLock.disable() else pinSetup = true },
+            )
+            if (pinSetup) PinSetupDialog(onClose = { pinSetup = false })
+        }
+
+        SettingsCard("Кастомизация") {
+            SettingsRow(
+                AppIcons.Settings,
+                tile(150f),
+                "Жидкое стекло",
+                "Стеклянные панели, карточки и кнопки",
+                checked = com.avenarius.app.ui.GlassPrefs.enabled,
+                onClick = { com.avenarius.app.ui.GlassPrefs.set(!com.avenarius.app.ui.GlassPrefs.enabled) },
+            )
             Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Тема", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Column(Modifier.selectableGroup()) {
@@ -1004,7 +1034,7 @@ private fun SettingsTab(
         }
 
         SettingsCard {
-            SettingsRow(AppIcons.Info, tile(60f), "О программе", onClick = onOpenAbout)
+            
             SettingsRow(
                 AppIcons.Logout,
                 MaterialTheme.colorScheme.error,
@@ -1035,7 +1065,7 @@ private fun SettingsCard(
                 modifier = Modifier.padding(start = 16.dp, bottom = 8.dp),
             )
         }
-        Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+        Surface(modifier = Modifier.liquidGlass(RoundedCornerShape(28.dp)), shape = RoundedCornerShape(28.dp), color = Color.Transparent) {
             Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), content = content)
         }
     }
@@ -1057,11 +1087,11 @@ private fun SettingsRow(
         Modifier.fillMaxWidth().clickableRow(onClick).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(tile), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(Color.Transparent), contentAlignment = Alignment.Center) {
             Icon(
                 icon,
                 contentDescription = null,
-                tint = if (danger) MaterialTheme.colorScheme.onError else MaterialTheme.colorScheme.onPrimary,
+                tint = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.size(20.dp),
             )
         }
