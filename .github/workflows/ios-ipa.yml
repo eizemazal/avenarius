@@ -2,6 +2,11 @@ name: iOS ipa
 
 on:
   workflow_dispatch:
+  push:
+    branches: [mods]
+    paths:
+      - "iosApp/**"
+      - ".github/workflows/ios-ipa.yml"
 
 permissions:
   contents: write
