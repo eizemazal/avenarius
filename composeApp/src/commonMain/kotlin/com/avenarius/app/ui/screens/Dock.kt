@@ -14,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
@@ -67,7 +68,11 @@ private fun Modifier.scale(s: Float) = graphicsLayer {
 internal fun Modifier.tabFade(tab: Tab): Modifier {
     val a = remember(tab) { Animatable(0f) }
     LaunchedEffect(a) { a.animateTo(1f, tween(260)) }
-    return graphicsLayer { alpha = a.value }
+    return graphicsLayer {
+        alpha = a.value
+        val r = (1f - a.value) * 40f
+        renderEffect = if (r > 1f) BlurEffect(r, r) else null
+    }
 }
 
 @Composable
