@@ -1,0 +1,60 @@
+name: iOS ipa
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Link Kotlin framework (device)
+        shell: bash
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :composeApp:linkDebugFrameworkIosArm64 --no-daemon --stacktrace 2>&1 | tee ios-build.log
+
+      - name: Generate Xcode project
+        shell: bash
+        run: |
+          brew install xcodegen
+          cd iosApp
+          xcodegen generate
+
+      - name: Build app (unsigned)
+        shell: bash
+        run: |
+          xcodebuild -project iosApp/Avenarius.xcodeproj -scheme Avenarius -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" 2>&1 | tee -a ios-build.log
+
+      - name: Package ipa
+        shell: bash
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Avenarius.app Payload/
+          zip -qr Avenarius.ipa Payload
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build-log
+          path: ios-build.log
+
+      - name: Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ipa-${{ github.run_number }}
+          name: Avenarius iOS ${{ github.run_number }}
+          prerelease: true
+          files: Avenarius.ipa
