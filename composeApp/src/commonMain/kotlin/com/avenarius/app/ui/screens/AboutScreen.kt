@@ -25,7 +25,7 @@ import com.avenarius.app.ui.components.openUriSafely
 import com.avenarius.app.ui.rememberAppReviewLauncher
 import com.avenarius.app.ui.theme.Spacing
 
-private const val APP_VERSION = "1.0.12"
+private const val APP_VERSION = "1.0.13"
 
 /** "About" screen: what the app is, its version, and how to support it (rating, GitHub). */
 @Composable
