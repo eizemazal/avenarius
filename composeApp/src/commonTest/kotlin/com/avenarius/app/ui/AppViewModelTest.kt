@@ -42,6 +42,7 @@ import com.avenarius.app.net.MaxApi
 import com.avenarius.app.net.MessageDeletion
 import com.avenarius.app.net.MessageHit
 import com.avenarius.app.net.Presence
+import com.avenarius.app.net.ProfileSuspendedException
 import com.avenarius.app.net.ReactionUpdate
 import com.avenarius.app.net.ReadMark
 import com.avenarius.app.net.SearchPage
@@ -99,13 +100,9 @@ private class FakeMaxClient : MaxApi {
     var refreshedToken: String? = null
     var codeResult: CodeResult = CodeResult.Success("login-token")
     var pinLimit: Int? = null
-    val favWrites = mutableListOf<Map<Long, Long>>()
-    var favFailure: Throwable? = null
 
-    override suspend fun setFavIndex(indexes: Map<Long, Long>) {
-        favWrites += indexes
-        favFailure?.let { throw it }
-    }
+    /** Fails the SMS-code check with this (what a suspended profile looks like to the ViewModel). */
+    var codeError: Throwable? = null
 
     /** When set, [sync] throws it — lets a test hold the session unestablished. */
     var syncFailure: Throwable? = null
@@ -179,7 +176,10 @@ private class FakeMaxClient : MaxApi {
 
     override suspend fun startAuth(phone: String): Int = 6
 
-    override suspend fun checkCode(code: String): CodeResult = codeResult
+    override suspend fun checkCode(code: String): CodeResult {
+        codeError?.let { throw it }
+        return codeResult
+    }
 
     override suspend fun register(
         firstName: String,
@@ -2492,6 +2492,23 @@ class AppViewModelTest {
     }
 
     @Test
+    fun submitCodeSuspendedProfileShowsTheRecoveryFlavourOfRestrictedScreen() {
+        fake.codeError = ProfileSuspendedException("Профиль заблокирован")
+        val vm = viewModel()
+        vm.submitCode("123456")
+
+        val s = vm.state.value
+        assertEquals(Screen.LOGIN_RESTRICTED, s.screen)
+        assertTrue(s.loginSuspended, "the suspended flavour, not the password dead end")
+        assertEquals("Профиль заблокирован", s.loginRestrictedDetail)
+        assertEquals("https://go.max.ru/recovery", s.recoveryUrl)
+        assertNull(prefs.token)
+
+        vm.restartLogin()
+        assertFalse(vm.state.value.loginSuspended, "the flavour resets with the screen")
+    }
+
+    @Test
     fun openChatThenBackReturnsToChats() {
         val chat = Chat(id = 42, title = "Диалог", lastMessageText = null, lastEventTime = 1)
         val vm = loggedIn(listOf(chat))
@@ -3892,33 +3909,36 @@ class AppViewModelTest {
             .favIndex
 
     @Test
-    fun pinningWritesTheDeviceAndTheServer() {
+    fun pinningPutsTheChatAtTheHeadOfTheAllFoldersFavorites() {
+        val all = ChatFolder(ChatFolder.ALL_ID, "Все")
+        fake.foldersToReturn = FoldersUpdate(listOf(all), listOf(all.id))
         val vm = loggedIn(listOf(row(1), row(2)))
 
         vm.togglePin(2)
-        val pinned = vm.favIndex(2)
-        assertTrue(pinned > 0)
-        assertEquals(listOf(mapOf(2L to pinned)), fake.favWrites)
-        assertEquals(mapOf(2L to pinned), prefs.pinnedAt)
 
-        fake.favFailure = RuntimeException("config.denied")
+        assertEquals(listOf(2L), fake.savedFolders.single().favorites, "a pin is the folder's favorites list, newest first")
+        assertTrue(vm.favIndex(2) > 0)
+        assertEquals(setOf(2L), prefs.pinnedChats, "the device keeps its own copy as the fallback")
+
         vm.togglePin(2)
-        assertEquals(mapOf(2L to 0L), fake.favWrites.last(), "0 unpins")
-        assertEquals(0L, vm.favIndex(2), "the device's unpin holds although the server refused")
+
+        assertEquals(emptyList<Long>(), fake.savedFolders.last().favorites, "unpinning removes it from the list")
+        assertEquals(0L, vm.favIndex(2))
         assertEquals(emptySet(), prefs.pinnedChats)
-        assertNull(vm.state.value.notice)
     }
 
     @Test
-    fun aRefusedServerPinStaysPinnedWithoutANotice() {
-        fake.favFailure = RuntimeException("config.denied")
+    fun aRefusedFolderWriteKeepsTheDevicePinAndSaysSo() {
+        fake.folderFailure = RuntimeException("folder.denied")
+        val all = ChatFolder(ChatFolder.ALL_ID, "Все")
+        fake.foldersToReturn = FoldersUpdate(listOf(all), listOf(all.id))
         val vm = loggedIn(listOf(row(1)))
 
         vm.togglePin(1)
 
-        assertTrue(vm.favIndex(1) > 0)
+        assertTrue(vm.favIndex(1) > 0, "the device's pin holds although the server refused")
         assertEquals(setOf(1L), prefs.pinnedChats)
-        assertNull(vm.state.value.notice)
+        assertEquals("folder.denied", vm.state.value.notice)
     }
 
     @Test
@@ -3964,26 +3984,89 @@ class AppViewModelTest {
     }
 
     @Test
-    fun aPinTheServerDoesNotKeepSurvivesARefresh() {
+    fun thePinSurvivesALogoutAndLoginBecauseTheServerHoldsIt() {
+        val all = ChatFolder(ChatFolder.ALL_ID, "Все")
+        fake.foldersToReturn = FoldersUpdate(listOf(all), listOf(all.id))
         val vm = loggedIn(listOf(row(1), row(2)))
         vm.togglePin(1)
-        val pinned = vm.favIndex(1)
 
-        // As measured: the write is accepted, yet the next sync reports favIndex 0.
+        // What the server now holds: the folder with the pin, and a chat list that (as
+        // measured) reports favIndex 0 no matter what was pinned.
+        fake.chats = listOf(row(1), row(2))
+        fake.foldersToReturn = FoldersUpdate(listOf(fake.savedFolders.last()), listOf(all.id))
+
+        // A logout wipes the device's own pins and the session; a fresh login has only the
+        // server's folder to go by.
+        prefs.clear()
+        prefs.token = "tok"
+        val fresh = viewModel()
+
+        assertTrue(fresh.favIndex(1) > 0, "the pin comes back from the server's folder")
+        assertEquals(0L, fresh.favIndex(2))
+    }
+
+    @Test
+    fun aPinRemovedOnAnotherDeviceLandsHereToo() {
+        val all = ChatFolder(ChatFolder.ALL_ID, "Все", favorites = listOf(1L, 2L))
+        fake.foldersToReturn = FoldersUpdate(listOf(all), listOf(all.id))
+        val vm = loggedIn(listOf(row(1), row(2), row(3).copy(favIndex = 7)))
+        assertEquals(
+            setOf(1L, 2L),
+            vm.state.value.chats
+                .filter { it.favIndex > 0 }
+                .map { it.id }
+                .toSet(),
+        )
+
+        // The folder arrives again without the second pin — and with a chat the old sync
+        // still reports as pinned.
+        val shrunk = all.copy(favorites = listOf(1L))
+        fake.foldersToReturn = FoldersUpdate(listOf(shrunk), listOf(all.id))
+        fake.chats = listOf(row(1), row(2), row(3).copy(favIndex = 7))
         vm.refresh()
 
-        assertEquals(pinned, vm.favIndex(1))
-        assertEquals(0L, vm.favIndex(2))
+        assertEquals(
+            setOf(1L),
+            vm.state.value.chats
+                .filter { it.favIndex > 0 }
+                .map { it.id }
+                .toSet(),
+            "the folder's list is the pin truth: 2 unpinned there, 3 never in it",
+        )
+    }
+
+    @Test
+    fun withoutFolderDataAPinStaysADevicePin() {
+        val vm = loggedIn(listOf(row(1), row(2).copy(favIndex = 5, muted = true)))
+        assertEquals(5L, vm.favIndex(2))
+
+        vm.togglePin(1)
+
+        assertTrue(vm.favIndex(1) > 0)
+        assertTrue(fake.savedFolders.isEmpty(), "nothing was sent anywhere")
+        assertEquals(setOf(1L), prefs.pinnedChats)
+
+        vm.refresh()
+
+        assertEquals(5L, vm.favIndex(2), "the server's own pin is kept as sent")
+        assertTrue(vm.favIndex(1) > 0, "the device's pin survives a refresh")
+        assertTrue(
+            vm.state.value.chats
+                .single { it.id == 2L }
+                .muted,
+        )
     }
 
     @Test
     fun theServersPinLimitIsKeptWithoutAsking() {
         fake.pinLimit = 1
-        val vm = loggedIn(listOf(row(1).copy(favIndex = 5), row(2)))
+        val all = ChatFolder(ChatFolder.ALL_ID, "Все", favorites = listOf(1L))
+        fake.foldersToReturn = FoldersUpdate(listOf(all), listOf(all.id))
+        val vm = loggedIn(listOf(row(1), row(2)))
 
         vm.togglePin(2)
 
-        assertTrue(fake.favWrites.isEmpty())
+        assertTrue(fake.savedFolders.isEmpty())
         assertEquals(0L, vm.favIndex(2))
         assertEquals("Закрепить можно не больше 1 чата", vm.state.value.notice)
     }
@@ -4002,7 +4085,7 @@ class AppViewModelTest {
         )
         vm.refresh()
         assertEquals(setOf(1L, 3L, 99L), prefs.pinnedChats, "a chat not loaded yet keeps its pin too")
-        assertTrue(fake.favWrites.isEmpty(), "nothing is moved anywhere on its own")
+        assertTrue(fake.savedFolders.isEmpty(), "nothing is moved anywhere on its own")
     }
 
     @Test
@@ -4184,30 +4267,6 @@ class AppViewModelTest {
                 ?.title,
             "straight back from their page, the header has the new name",
         )
-    }
-
-    @Test
-    fun aPinTheServerHoldsReadsBackTheSameOnRefreshAsOnTheFirstSync() {
-        val vm = loggedIn(listOf(row(1), row(2).copy(favIndex = 5, muted = true)))
-        assertEquals(
-            5L,
-            vm.state.value.chats
-                .single { it.id == 2L }
-                .favIndex,
-        )
-
-        vm.togglePin(1)
-        val pinned = fake.favWrites.single().getValue(1L)
-        // The server now holds both pins and the mute.
-        fake.chats = listOf(row(1).copy(favIndex = pinned), row(2).copy(favIndex = 5, muted = true))
-        vm.refresh()
-
-        val chats =
-            vm.state.value.chats
-                .associateBy { it.id }
-        assertEquals(pinned, chats.getValue(1L).favIndex, "the pin survives a refresh")
-        assertEquals(5L, chats.getValue(2L).favIndex)
-        assertTrue(chats.getValue(2L).muted)
     }
 
     @Test

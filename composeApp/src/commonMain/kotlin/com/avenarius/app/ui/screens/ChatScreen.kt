@@ -1155,7 +1155,10 @@ internal fun ChatScreen(
                             selecting = selecting,
                             selected = msg.id != null && msg.id in selected,
                             searchQuery = searchQuery.trim().takeIf { searchOpen && it.length >= 2 },
-                            onLongClick = { msg.id?.let { id -> selected = if (id in selected) selected - id else selected + id } },
+                            // The official gestures: a long-press opens the context menu, «Выбрать»
+                            // in it starts the picking, then any tap on a row toggles (onToggle).
+                            onLongClick = { menuTarget = msg },
+                            onToggle = { msg.id?.let { id -> selected = if (id in selected) selected - id else selected + id } },
                             onDoubleClick =
                                 quickReaction?.takeIf { !selecting && msg.id != null }?.let { emoji -> { onReact(msg, emoji) } },
                             onReplyClick = msg.replyTo?.messageId?.let { id -> { jumpTo(id) } },
@@ -1442,6 +1445,8 @@ private fun MessageRow(
     selected: Boolean = false,
     /** The in-chat search query, marked inside the text. */
     searchQuery: String? = null,
+    /** Picks/unpicks this message; every tap on the row does this while [selecting]. */
+    onToggle: () -> Unit = {},
     onLongClick: () -> Unit = {},
     /** Double tap (quick reaction); null keeps single taps instant. */
     onDoubleClick: (() -> Unit)? = null,
@@ -1488,12 +1493,29 @@ private fun MessageRow(
         if (highlighted || selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f) else Color.Transparent,
         label = "hit",
     )
+    // While picking, every tap anywhere on the row — the bubble, a photo, a link, a poll answer,
+    // the gutters around the bubble, the pick mark — picks or unpicks this message: the child
+    // actions below are held back so their taps can't escape, and the row itself takes the taps
+    // that land nowhere else. (Outside picking, taps inside the bubble open the context menu and
+    // a long-press opens it with a haptic tick, as the official client does.)
+    val picking = selecting
+    val openMenu = {
+        if (!picking) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        onLongClick()
+    }
     Box(
         Modifier
             .fillMaxWidth()
             .padding(top = if (startsRun) Spacing.s else 0.dp)
             .clip(RoundedCornerShape(Radius.small))
-            .background(tint),
+            .background(tint)
+            .then(
+                if (picking) {
+                    Modifier.combinedClickable(onClick = onToggle, onLongClick = onToggle)
+                } else {
+                    Modifier
+                },
+            ),
     ) {
         if (selecting) {
             // The pick mark sits on the side the bubble doesn't.
@@ -1538,27 +1560,32 @@ private fun MessageRow(
                         scaleY = progress
                     },
         )
+        // While picking, the row's taps toggle the message; swiping to reply would fight them.
         val swipeToReply =
-            Modifier.pointerInput(rowKey) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        if (offsetX.value <= -triggerPx) onSwipeReply()
-                        triggered = false
-                        scope.launch { offsetX.animateTo(0f) }
-                    },
-                    onDragCancel = {
-                        triggered = false
-                        scope.launch { offsetX.animateTo(0f) }
-                    },
-                ) { _, dragAmount ->
-                    val target = (offsetX.value + dragAmount).coerceIn(-maxPx, 0f)
-                    if (!triggered && target <= -triggerPx) {
-                        triggered = true
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    } else if (triggered && target > -triggerPx) {
-                        triggered = false
+            if (picking) {
+                Modifier
+            } else {
+                Modifier.pointerInput(rowKey) {
+                    detectHorizontalDragGestures(
+                        onDragEnd = {
+                            if (offsetX.value <= -triggerPx) onSwipeReply()
+                            triggered = false
+                            scope.launch { offsetX.animateTo(0f) }
+                        },
+                        onDragCancel = {
+                            triggered = false
+                            scope.launch { offsetX.animateTo(0f) }
+                        },
+                    ) { _, dragAmount ->
+                        val target = (offsetX.value + dragAmount).coerceIn(-maxPx, 0f)
+                        if (!triggered && target <= -triggerPx) {
+                            triggered = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        } else if (triggered && target > -triggerPx) {
+                            triggered = false
+                        }
+                        scope.launch { offsetX.snapTo(target) }
                     }
-                    scope.launch { offsetX.snapTo(target) }
                 }
             }
         Row(
@@ -1571,7 +1598,11 @@ private fun MessageRow(
             // Avatars are only meaningful in group chats; in a 1:1 dialog the only
             // other participant is obvious, so no avatar gutter is shown.
             if (!isMine && isGroup) {
-                if (startsRun) Avatar(senderName, senderAvatar, 32.dp, onClick = onAvatarClick) else Spacer(Modifier.size(32.dp))
+                if (startsRun) {
+                    Avatar(senderName, senderAvatar, 32.dp, onClick = if (picking) onToggle else onAvatarClick)
+                } else {
+                    Spacer(Modifier.size(32.dp))
+                }
                 Spacer(Modifier.width(Spacing.s))
             }
             // A message that is nothing but a round video gets no bubble: the circle
@@ -1624,8 +1655,13 @@ private fun MessageRow(
                         .widthIn(max = maxWidth)
                         .clip(bubbleShape)
                         .background(bubbleColor)
-                        .combinedClickable(onClick = onClick, onLongClick = onLongClick, onDoubleClick = onDoubleClick)
-                        .padding(
+                        .combinedClickable(
+                            // Picking: any tap or long-press on the bubble picks/unpicks; otherwise
+                            // a tap opens the menu and a long-press opens it with a haptic tick.
+                            onClick = if (picking) onToggle else onClick,
+                            onLongClick = if (picking) onToggle else openMenu,
+                            onDoubleClick = onDoubleClick,
+                        ).padding(
                             horizontal =
                                 if (bare) {
                                     0.dp
@@ -1665,7 +1701,7 @@ private fun MessageRow(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier =
                                     if (onForwardClick != null) {
-                                        headerInset.clickable(onClick = onForwardClick)
+                                        headerInset.clickable(onClick = if (picking) onToggle else onForwardClick)
                                     } else {
                                         headerInset
                                     },
@@ -1675,10 +1711,11 @@ private fun MessageRow(
                         msg.replyTo?.let { reply ->
                             Box(
                                 inset.then(
-                                    if (onReplyClick !=
-                                        null
-                                    ) {
-                                        Modifier.clip(RoundedCornerShape(Radius.small)).clickable(onClick = onReplyClick)
+                                    if (onReplyClick != null) {
+                                        Modifier
+                                            .clip(
+                                                RoundedCornerShape(Radius.small),
+                                            ).clickable(onClick = if (picking) onToggle else onReplyClick)
                                     } else {
                                         Modifier
                                     },
@@ -1711,9 +1748,9 @@ private fun MessageRow(
                             if (media.isVideoNote) {
                                 // Played in place, inside its circle — not in the
                                 // full-screen rectangular viewer.
-                                VideoNoteView(media, videoNoteState, onVideoNoteClick)
+                                VideoNoteView(media, videoNoteState, if (picking) onToggle else onVideoNoteClick)
                             } else {
-                                MediaThumbnail(media, onClick = { onMediaClick(media, msg.id) })
+                                MediaThumbnail(media, onClick = { if (picking) onToggle() else onMediaClick(media, msg.id) })
                             }
                             Spacer(Modifier.height(4.dp))
                         }
@@ -1723,7 +1760,7 @@ private fun MessageRow(
                                     voice = voice,
                                     fg = fg,
                                     state = voiceState,
-                                    onClick = onVoiceClick,
+                                    onClick = if (picking) onToggle else onVoiceClick,
                                     onSeek = onVoiceSeek,
                                 )
                             }
@@ -1736,7 +1773,7 @@ private fun MessageRow(
                                     fg = fg,
                                     downloaded = file.fileId in downloadedFiles,
                                     progress = downloadingFiles[file.fileId],
-                                    onClick = { onDownloadFile(file) },
+                                    onClick = { if (picking) onToggle() else onDownloadFile(file) },
                                 )
                             }
                             Spacer(Modifier.height(4.dp))
@@ -1749,18 +1786,44 @@ private fun MessageRow(
                                     msg.text,
                                     MessageTextStyle(),
                                     fg,
-                                    onLinkClick,
+                                    if (picking) {
+                                        // Picking: a link tap picks the message, and reports the
+                                        // tap handled so it never opens the browser.
+                                        { _: String ->
+                                            onToggle()
+                                            true
+                                        }
+                                    } else {
+                                        onLinkClick
+                                    },
                                     linkColor = if (isMine) fg else MaterialTheme.colorScheme.primary,
                                     spans = msg.spans,
                                     highlight = searchQuery,
                                 )
                             }
                         }
-                        msg.linkPreview?.let { preview -> Box(inset) { LinkPreviewCard(preview, fg) } }
-                        msg.poll?.let { poll -> Box(inset) { PollView(poll, fg, onVote) } }
-                        msg.location?.let { place -> Box(inset) { LocationCard(place, fg) } }
+                        msg.linkPreview?.let { preview -> Box(inset) { LinkPreviewCard(preview, fg, if (picking) onToggle else null) } }
+                        msg.poll?.let { poll ->
+                            Box(inset) { PollView(poll, fg, if (picking) ({ _: Set<Int> -> onToggle() }) else onVote) }
+                        }
+                        msg.location?.let { place -> Box(inset) { LocationCard(place, fg, if (picking) onToggle else null) } }
                         msg.contact?.let { card ->
-                            Box(inset) { ContactCardView(card, fg, if (isMine) fg else MaterialTheme.colorScheme.primary, onWriteTo) }
+                            Box(inset) {
+                                ContactCardView(
+                                    card,
+                                    fg,
+                                    if (isMine) fg else MaterialTheme.colorScheme.primary,
+                                    if (picking) {
+                                        (
+                                            { _: UserInfo ->
+                                                onToggle()
+                                            }
+                                        )
+                                    } else {
+                                        onWriteTo
+                                    },
+                                )
+                            }
                         }
                         // A bot's buttons: full width, one per line, as the official client lays them out.
                         msg.buttons.flatten().forEach { button ->
@@ -1768,7 +1831,7 @@ private fun MessageRow(
                                 button,
                                 fg,
                                 busy = button in pressingButtons,
-                                onPress = { onBotButton(button) },
+                                onPress = { if (picking) onToggle() else onBotButton(button) },
                                 modifier = inset.padding(top = Spacing.xs).fillMaxWidth(),
                             )
                         }
@@ -1784,7 +1847,7 @@ private fun MessageRow(
                             horizontalArrangement = Arrangement.spacedBy(Spacing.xs, Alignment.End),
                             verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                         ) {
-                            msg.reactions.forEach { r -> ReactionChip(r, fg) { onReactionClick(r.emoji) } }
+                            msg.reactions.forEach { r -> ReactionChip(r, fg) { if (picking) onToggle() else onReactionClick(r.emoji) } }
                             MessageMeta(msg, isMine, fg, Modifier.align(Alignment.CenterVertically))
                         }
                     }
@@ -1846,11 +1909,15 @@ private fun StagedAttachments(
     }
 }
 
-/** A link-preview card (server SHARE attach): image + title + description, opens the URL. */
+/**
+ * A link-preview card (server SHARE attach): image + title + description, opens the URL.
+ * [onClick] replaces that action — it is what message picking passes, so a tap picks the message.
+ */
 @Composable
 private fun LinkPreviewCard(
     preview: LinkPreview,
     fg: Color,
+    onClick: (() -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
     Column(
@@ -1859,7 +1926,13 @@ private fun LinkPreviewCard(
             .widthIn(max = 260.dp)
             .clip(RoundedCornerShape(Radius.small))
             .background(fg.copy(alpha = 0.10f))
-            .clickable { uriHandler.openUriSafely(preview.url) },
+            .clickable {
+                if (onClick != null) {
+                    onClick()
+                } else {
+                    uriHandler.openUriSafely(preview.url)
+                }
+            },
     ) {
         preview.imageUrl?.let { img ->
             AsyncImage(
@@ -2218,11 +2291,16 @@ private fun PollView(
     }
 }
 
-/** A shared place: its coordinates; a tap opens it on a map (OpenStreetMap, which needs no app or account). */
+/**
+ * A shared place: its coordinates; a tap opens it on a map (OpenStreetMap, which needs no app or
+ * account). [onClick] replaces that action — it is what message picking passes, so a tap picks
+ * the message.
+ */
 @Composable
 private fun LocationCard(
     place: com.avenarius.app.model.GeoPoint,
     fg: Color,
+    onClick: (() -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
 
@@ -2233,8 +2311,13 @@ private fun LocationCard(
         Modifier
             .clip(RoundedCornerShape(Radius.small))
             .background(fg.copy(alpha = 0.10f))
-            .clickable { uriHandler.openUriSafely("https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=16/$lat/$lon") }
-            .padding(Spacing.m),
+            .clickable {
+                if (onClick != null) {
+                    onClick()
+                } else {
+                    uriHandler.openUriSafely("https://www.openstreetmap.org/?mlat=$lat&mlon=$lon#map=16/$lat/$lon")
+                }
+            }.padding(Spacing.m),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(AppIcons.Location, contentDescription = null, tint = fg, modifier = Modifier.size(28.dp))

@@ -53,6 +53,7 @@ import com.avenarius.app.net.MessageHit
 import com.avenarius.app.net.PasswordSetupRequiredException
 import com.avenarius.app.net.Presence
 import com.avenarius.app.net.Privacy
+import com.avenarius.app.net.ProfileSuspendedException
 import com.avenarius.app.net.SessionInfo
 import com.avenarius.app.net.SyncResult
 import com.avenarius.app.net.applying
@@ -295,6 +296,8 @@ data class AppState(
     val restore: PasswordRestore? = null,
     /** The server's own words when it demanded a login password (shown on [Screen.LOGIN_RESTRICTED]). */
     val loginRestrictedDetail: String? = null,
+    /** True when the restriction is a suspended profile (recovery, not the password dead end). */
+    val loginSuspended: Boolean = false,
     /** Profile-recovery web URL for the restricted-login screen (server's `recovery-url`, or default). */
     val recoveryUrl: String = "",
     /** The login-password settings flow while [Screen.TWOFA] is open. */
@@ -1200,6 +1203,8 @@ class AppViewModel(
         viewModelScope.launch {
             client.folderUpdates.collect { u ->
                 _state.update { it.copy(folders = it.folders.applying(u), folderOrder = it.folderOrder.applyingOrder(u)) }
+                // Pins travel with the folder: a pin made or removed elsewhere lands here too.
+                applyFolderPins()
             }
         }
         // The other party deleted a message (op142): drop it from the open chat live.
@@ -1547,6 +1552,19 @@ class AppViewModel(
                         it.copy(
                             screen = Screen.LOGIN_RESTRICTED,
                             loginRestrictedDetail = e.serverText,
+                            loginSuspended = false,
+                            recoveryUrl = recoveryUrlOrDefault(),
+                        )
+                    }
+                    return@launchBusy
+                } catch (e: ProfileSuspendedException) {
+                    // Suspended or blocked: Max restores it on the recovery site, not here.
+                    client.disconnect()
+                    _state.update {
+                        it.copy(
+                            screen = Screen.LOGIN_RESTRICTED,
+                            loginRestrictedDetail = e.serverText,
+                            loginSuspended = true,
                             recoveryUrl = recoveryUrlOrDefault(),
                         )
                     }
@@ -1571,7 +1589,12 @@ class AppViewModel(
                     // device that is already signed in; then the user retries from the phone.
                     client.disconnect()
                     _state.update {
-                        it.copy(screen = Screen.LOGIN_RESTRICTED, loginRestrictedDetail = null, recoveryUrl = recoveryUrlOrDefault())
+                        it.copy(
+                            screen = Screen.LOGIN_RESTRICTED,
+                            loginRestrictedDetail = null,
+                            loginSuspended = false,
+                            recoveryUrl = recoveryUrlOrDefault(),
+                        )
                     }
                 }
             }
@@ -1591,6 +1614,7 @@ class AppViewModel(
                 passwordHint = null,
                 passwordEmail = null,
                 loginRestrictedDetail = null,
+                loginSuspended = false,
                 restore = null,
             )
         }
@@ -4017,6 +4041,7 @@ class AppViewModel(
                     folderOrder = emptyList<String>().applyingOrder(update),
                 )
             }
+            applyFolderPins()
         }
     }
 
@@ -4027,15 +4052,21 @@ class AppViewModel(
     private val folderWritesLeft = mutableMapOf<String, Int>()
 
     /**
-     * Creates or changes [folder] (sent whole). Optimistic; a refusal says so and, unless a newer change
-     * of the folder is still on its way, puts back what the server last accepted.
+     * Creates or changes [folder] (sent whole). Optimistic; a refusal says so ([failureNotice]
+     * names what the user tried — a folder edit or a pin) and, unless a newer change of the
+     * folder is still on its way, puts back what the server last accepted.
      */
-    fun saveFolder(folder: ChatFolder) {
+    fun saveFolder(
+        folder: ChatFolder,
+        failureNotice: String = "Не удалось сохранить папку",
+    ) {
         val id = folder.id
         if (id !in folderAccepted) folderAccepted[id] = _state.value.folders.firstOrNull { it.id == id }
         folderWritesLeft[id] = (folderWritesLeft[id] ?: 0) + 1
         val update = FoldersUpdate(listOf(folder))
         _state.update { it.copy(folders = it.folders.applying(update), folderOrder = it.folderOrder.applyingOrder(update)) }
+        // Folder pins follow the folder: the «Все» favorites decide which rows are pinned.
+        applyFolderPins()
         viewModelScope.launch {
             folderWrites.withLock {
                 try {
@@ -4051,8 +4082,10 @@ class AppViewModel(
                             newer -> s // the newer write carries this change too
                             accepted != null -> s.copy(folders = s.folders.map { if (it.id == id) accepted else it })
                             else -> s.copy(folders = s.folders.filterNot { it.id == id }, folderOrder = s.folderOrder - id)
-                        }.copy(notice = e.message ?: "Не удалось сохранить папку")
+                        }.copy(notice = e.message ?: failureNotice)
                     }
+                    // The pins follow the folder back, too.
+                    applyFolderPins()
                 } finally {
                     val left = (folderWritesLeft[id] ?: 1) - 1
                     if (left > 0) {
@@ -4297,10 +4330,13 @@ class AppViewModel(
     }
 
     /**
-     * Pins [chatId] at the top of the list, or unpins it. The server is asked too (favIndex), but it
-     * was measured to accept the write and still report favIndex 0 at the next sync, so the device's
-     * own pin ([Prefs.pinnedAt]) is what keeps it: a refused or ignored server write changes nothing
-     * here. The demo keeps its pins in its own offline data, not on the device.
+     * Pins [chatId] at the top of the list, or unpins it. A pin is the chat's id in the «Все»
+     * folder's `favorites` (FOLDERS_UPDATE, newest first) — the mechanism the official client
+     * uses, and the only one the server keeps across syncs, devices and logins (a CONFIG
+     * `favIndex` write is accepted but reported back as 0 at the next sync, as measured).
+     * The row pins optimistically; a refusal reverts it with a notice, but the device's own
+     * copy of the pin ([Prefs.pinnedAt]) keeps it usable until folder data loads. The demo
+     * keeps its pins in its own offline data, not on the device.
      */
     fun togglePin(chatId: Long) {
         val s = _state.value
@@ -4311,21 +4347,59 @@ class AppViewModel(
             _state.update { it.copy(notice = "Закрепить можно не больше $limit ${plural(limit, "чата", "чатов", "чатов")}") }
             return
         }
-        val index = if (pin) nowMillis() else 0L
-        _state.update { st -> st.copy(chats = st.chats.map { if (it.id == chatId) it.copy(favIndex = index) else it }) }
-        if (!s.demoMode) prefs.pinnedAt = if (pin) prefs.pinnedAt + (chatId to index) else prefs.pinnedAt - chatId
-        viewModelScope.launch { runCatching { client.setFavIndex(mapOf(chatId to index)) } }
+        // The device's copy of the pin: the fallback while the folder list is unavailable, and
+        // what a refused server write leaves working. On unpin it must go too, or the next
+        // merge would pin the chat right back.
+        if (!s.demoMode) prefs.pinnedAt = if (pin) prefs.pinnedAt + (chatId to nowMillis()) else prefs.pinnedAt - chatId
+        val all = s.folders.firstOrNull { it.isAll }
+        if (all == null) {
+            // No folder data (FOLDERS_GET failed or hasn't finished): the local pin is all we can keep.
+            val index = if (pin) nowMillis() else 0L
+            _state.update { st -> st.copy(chats = st.chats.map { if (it.id == chatId) it.copy(favIndex = index) else it }) }
+            return
+        }
+        // The folder is the pin list: the id goes to the head, so the newest pin sorts first.
+        val favorites = if (pin) (listOf(chatId) + all.favorites).distinct() else all.favorites - chatId
+        saveFolder(all.copy(favorites = favorites), "Не удалось закрепить чат")
     }
 
     /**
      * [chats] as the server sent them, with this device's pins added: pinned when either side says so,
      * at the later of the two times, so the latest pin stays on top. A pin from before times were kept
-     * counts as the oldest.
+     * counts as the oldest. (The folder list isn't known yet at sync time; [applyFolderPins] follows
+     * once it loads.)
      */
     private fun withLocalPins(chats: List<Chat>): List<Chat> {
         val local = prefs.pinnedAt
         if (local.isEmpty()) return chats
         return chats.map { c -> local[c.id]?.let { at -> c.copy(favIndex = maxOf(c.favIndex, at, 1L)) } ?: c }
+    }
+
+    /**
+     * Re-reads the chat pins from the «Все» folder's `favorites` — the server's pin list, newest
+     * first, and the only thing that survives a re-login (the device's own pins do not). The chat's
+     * `favIndex` is only a display sort key: the position in the list decides; a chat the list no
+     * longer names is unpinned, unless this device keeps a local pin for it. Runs whenever the
+     * folders change (load, our own writes, a push from another device).
+     */
+    private fun applyFolderPins() {
+        _state.update { s ->
+            val favorites = s.folders.firstOrNull { it.isAll }?.favorites ?: return@update s
+            val local = prefs.pinnedAt
+            s.copy(
+                chats =
+                    s.chats.map { c ->
+                        val i = favorites.indexOf(c.id)
+                        when {
+                            i >= 0 -> c.copy(favIndex = (favorites.size - i).toLong().coerceAtLeast(1L))
+                            local.containsKey(c.id) -> c.copy(favIndex = local.getValue(c.id).coerceAtLeast(1L))
+                            // Not in the list: a server-reported favIndex is stale by the next sync
+                            // anyway (measured), so the folder's word stands — the pin is off.
+                            else -> c.copy(favIndex = 0L)
+                        }
+                    },
+            )
+        }
     }
 
     /** Runs once a sync is in: the folders. */

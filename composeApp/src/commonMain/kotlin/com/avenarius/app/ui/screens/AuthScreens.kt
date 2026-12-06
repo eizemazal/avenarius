@@ -349,9 +349,11 @@ private fun RestoreHintStep(
 }
 
 /**
- * The server accepted the SMS code but won't sign this device in until the account has
- * a login password — which can only be created from a device that is already signed
- * in. Wording follows the official client's "restricted login" screen.
+ * The server won't sign this device in. Two flavours, both with the official client's wording:
+ * a suspended profile ([suspended]; only the recovery site can restore it), or a login password
+ * that doesn't exist yet and can only be created on a device that is already signed in. The
+ * secondary button then opens the server's recovery page with `action=reset-session` — the
+ * page that shows the number to call and unlocks the sessions (go.max.ru/reset-session).
  */
 @Composable
 internal fun RestrictedLoginScreen(
@@ -359,27 +361,32 @@ internal fun RestrictedLoginScreen(
     detail: String?,
     /** The profile-recovery web URL (from the server, or the default). */
     recoveryUrl: String,
+    /** A suspended/blocked profile, not the missing-password dead end. */
+    suspended: Boolean = false,
     onRetry: () -> Unit,
 ) {
     val uriHandler = LocalUriHandler.current
     CenteredForm {
-        Text("Нужен пароль для входа", style = MaterialTheme.typography.headlineMedium)
-        Text(
-            "Max ограничил вход в этот профиль. Есть два пути вернуть доступ.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Text(
-            "Если у вас есть другой телефон, где вы уже вошли в Max:\n" +
-                "откройте там Max → Настройки → Безопасность → Пароль для входа, установите пароль, " +
-                "затем вернитесь сюда и войдите снова — после кода из СМС Авенариус попросит этот пароль.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Text(
-            "Если другого устройства нет — пройдите восстановление профиля на сайте Max. " +
-                "Откройте его с этого телефона через мобильный интернет (не Wi-Fi) и без VPN: " +
-                "сайт проверит, что SIM-карта с вашим номером стоит в этом устройстве.",
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        if (suspended) {
+            Text("Профиль приостановлен", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                "Max не пускает в этот профиль. Причину и решение знает только сам Max; " +
+                    "профиль можно восстановить на его сайте.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        } else {
+            Text("Нужен пароль для входа", style = MaterialTheme.typography.headlineMedium)
+            Text(
+                "Max ограничил вход в этот профиль. Есть два пути вернуть доступ.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Text(
+                "Если у вас есть другой телефон, где вы уже вошли в Max:\n" +
+                    "откройте там Max → Настройки → Безопасность → Пароль для входа, установите пароль, " +
+                    "затем вернитесь сюда и войдите снова — после кода из СМС Авенариус попросит этот пароль.",
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
         if (!detail.isNullOrBlank()) {
             Text(
                 "Сообщение Max: $detail",
@@ -390,10 +397,27 @@ internal fun RestrictedLoginScreen(
         Button(onClick = onRetry, modifier = Modifier.fillMaxWidth()) {
             Text("Повторить вход")
         }
-        // Opens Max's self-recovery web flow in the browser — the same page the official
-        // app opens; the carrier check happens there, not in the app.
-        OutlinedButton(onClick = { uriHandler.openUriSafely(recoveryUrl) }, modifier = Modifier.fillMaxWidth()) {
-            Text("Восстановить профиль")
+        if (suspended) {
+            // The profile is gone from our side: only Max's recovery site can restore it.
+            OutlinedButton(onClick = { uriHandler.openUriSafely(recoveryUrl) }, modifier = Modifier.fillMaxWidth()) {
+                Text("Восстановить профиль")
+            }
+        } else {
+            // The official client's "no access to that device": recovery + action=reset-session,
+            // the page with the number to call that unlocks the sign-in sessions.
+            OutlinedButton(
+                onClick = { uriHandler.openUriSafely(AppLinks.resetSessionUrl(recoveryUrl)) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Нет доступа к устройству")
+            }
+            Text(
+                "Откроется страница Max, где показан номер телефона: позвоните по нему, чтобы снять " +
+                    "ограничение входа. Страница может проверить SIM-карту — открывайте её с этого телефона, " +
+                    "через мобильный интернет и без VPN.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
         LoginHelpLink(label = "Подробнее о входе", anchor = "password-required")
     }

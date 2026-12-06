@@ -277,7 +277,8 @@ internal class DemoFixtures(
 
     val folders =
         listOf(
-            ChatFolder(ChatFolder.ALL_ID, "Все"),
+            // The favorites list is the server's pin list, newest first (see togglePin).
+            ChatFolder(ChatFolder.ALL_ID, "Все", favorites = listOf(WORK, dialog(ALICE))),
             ChatFolder("demo.work", "Работа", include = listOf(WORK, dialog(BORIS), dialog(VERA), BOOKS)),
             ChatFolder("demo.family", "Семья", include = listOf(FAMILY, dialog(MOM))),
             // Filter 2 = CHANNEL: every channel, no list kept by hand.

@@ -203,6 +203,15 @@ class AuthSessionExpiredException(
     message: String,
 ) : RuntimeException(message)
 
+/**
+ * The profile is suspended or blocked (`error.profile.suspended`, `auth.blocked`,
+ * `error.profile.blocked`): Max lets the owner restore it on the recovery site, not here.
+ * [serverText] is the server's own wording, shown as a detail under our explanation.
+ */
+class ProfileSuspendedException(
+    val serverText: String?,
+) : RuntimeException(serverText ?: "Профиль приостановлен")
+
 /** A user resolved by phone lookup. */
 data class FoundUser(
     val userId: Long,
@@ -541,9 +550,6 @@ interface MaxApi {
 
     /** Deletes folder [id]; its chats stay. */
     suspend fun deleteFolder(id: String) = Unit
-
-    /** Pins chats (favIndex = when, epoch ms) or unpins them (0), all in one CONFIG write. The default does nothing. */
-    suspend fun setFavIndex(indexes: Map<Long, Long>) = Unit
 
     /** Mutes or unmutes notifications for [chatId] (server `dontDisturbUntil`). */
     suspend fun setChatMuted(
@@ -1603,15 +1609,6 @@ class MaxClient : MaxApi {
         return (payload["chat"] as? JsonObject)?.let { parseChat(it, emptyMap()) }
     }
 
-    override suspend fun setFavIndex(indexes: Map<Long, Long>) =
-        // favIndex = when the chat was pinned (epoch ms), as the official client's addToFavorites; 0 unpins
-        // (removeFromFavorites).
-        writeChatSettings(
-            "favIndex",
-            indexes,
-            if (indexes.values.all { it == 0L }) "Не удалось открепить чат" else "Не удалось закрепить чат",
-        )
-
     override suspend fun setChatMuted(
         chatId: Long,
         muted: Boolean,
@@ -1822,6 +1819,13 @@ class MaxClient : MaxApi {
         return when (code) {
             "login.token", "track.not.found", "phone.not.checked" ->
                 AuthSessionExpiredException("Время на вход истекло, запросите код ещё раз")
+            // The official client's "restricted login": a password must exist first, and it can
+            // only be created on a device that is already signed in (RestrictLoginScreen).
+            "error.profile.active.session.no2fa" ->
+                PasswordSetupRequiredException(payload.readableServerMessage())
+            // Suspended/blocked profiles: the recovery site is the only way forward.
+            "error.profile.suspended", "auth.blocked", "error.profile.blocked" ->
+                ProfileSuspendedException(payload.readableServerMessage())
             "login.blocked" -> IllegalStateException("Вход временно заблокирован, попробуйте позже")
             "login.flood", "too.many.requests" -> IllegalStateException("Слишком много попыток, попробуйте позже")
             "password2fa.wrong" -> IllegalStateException("Неверный пароль")

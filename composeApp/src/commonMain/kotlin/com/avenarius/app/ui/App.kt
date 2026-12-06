@@ -176,6 +176,7 @@ fun App(viewModel: AppViewModel) {
                                 RestrictedLoginScreen(
                                     detail = state.loginRestrictedDetail,
                                     recoveryUrl = state.recoveryUrl,
+                                    suspended = state.loginSuspended,
                                     onRetry = viewModel::restartLogin,
                                 )
                             Screen.TWOFA ->

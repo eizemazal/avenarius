@@ -463,10 +463,6 @@ class DemoMaxApi(
         updateChat(chatId) { it.copy(muted = muted) }
     }
 
-    override suspend fun setFavIndex(indexes: Map<Long, Long>) {
-        indexes.forEach { (id, index) -> updateChat(id) { it.copy(favIndex = index) } }
-    }
-
     override suspend fun clearHistory(
         chatId: Long,
         lastEventTime: Long,
@@ -606,6 +602,16 @@ class DemoMaxApi(
 
     override suspend fun saveFolder(folder: ChatFolder) {
         folders = if (folders.any { it.id == folder.id }) folders.map { if (it.id == folder.id) folder else it } else folders + folder
+        // Pinning in the demo is the same mechanism as online: the «Все» folder's favorites,
+        // newest first (the position stands in for the pin time).
+        if (folder.isAll) {
+            folder.favorites.forEachIndexed { i, id -> updateChat(id) { it.copy(favIndex = folder.favorites.size - i.toLong()) } }
+            chats.values.filter { it.id !in folder.favorites && it.favIndex > 0 }.forEach {
+                updateChat(
+                    it.id,
+                ) { c -> c.copy(favIndex = 0) }
+            }
+        }
     }
 
     override suspend fun reorderFolders(order: List<String>) {
