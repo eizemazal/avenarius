@@ -59,9 +59,14 @@ object Lz4 {
             }
             ensure(matchLen)
             var matchPos = outLen - offset
-            // Byte-by-byte to support overlapping copies (offset < matchLen).
-            repeat(matchLen) {
-                out[outLen++] = out[matchPos++]
+            if (offset >= matchLen) {
+                out.copyInto(out, outLen, matchPos, matchPos + matchLen)
+                outLen += matchLen
+            } else {
+                // Byte-by-byte to support overlapping RLE copies (offset < matchLen).
+                repeat(matchLen) {
+                    out[outLen++] = out[matchPos++]
+                }
             }
         }
         return out.copyOf(outLen)

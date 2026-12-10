@@ -38,6 +38,8 @@ interface CallEngine {
 
     fun setCameraEnabled(enabled: Boolean)
 
+    fun setSpeakerEnabled(enabled: Boolean) {}
+
     fun switchCamera()
 
     fun close()
@@ -52,8 +54,14 @@ sealed interface CallEngineEvent {
         val sdpMLineIndex: Int?,
     ) : CallEngineEvent
 
+    /** ICE connectivity checks have started. */
+    data object Checking : CallEngineEvent
+
     /** ICE/DTLS connected — media is flowing. */
     data object Connected : CallEngineEvent
+
+    /** ICE connectivity temporarily interrupted (attempting recovery). */
+    data object Disconnected : CallEngineEvent
 
     /** The remote peer's video track appeared or went away. */
     data class RemoteVideo(

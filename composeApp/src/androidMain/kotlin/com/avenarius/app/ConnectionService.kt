@@ -1,5 +1,7 @@
 package com.avenarius.app
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
@@ -18,6 +21,7 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.avenarius.app.model.CallDirection
 import com.avenarius.app.model.CallKind
 import com.avenarius.app.model.CallState
@@ -46,6 +50,9 @@ class ConnectionService : Service() {
     /** Cache of resolved sender names (for group members not in your contacts). */
     private val nameCache = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
+    /** Per-chat last alert timestamp (epoch ms) so rapid bursts update silently instead of spamming SystemUI. */
+    private val lastAlertAt = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -71,7 +78,7 @@ class ConnectionService : Service() {
             try {
                 startForeground(ONGOING_ID, buildOngoingNotification())
                 true
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 false
             }
         if (intent?.action == ACTION_STOP || !foreground) {
@@ -111,9 +118,9 @@ class ConnectionService : Service() {
      * background nothing renders that state, so the service must do what a phone does:
      * ring, vibrate, and put up a full-screen call notification with accept/decline.
      */
+    @SuppressLint("MissingPermission")
     private suspend fun onCallState(call: CallState?) {
-        val ringing = call != null && call.status == CallStatus.RINGING && call.direction == CallDirection.INCOMING
-        if (ringing && call != null) {
+        if (call != null && call.status == CallStatus.RINGING && call.direction == CallDirection.INCOMING) {
             if (call.conversationId == ringingId) return
             ringingId = call.conversationId
             startRinging()
@@ -126,6 +133,7 @@ class ConnectionService : Service() {
             // In the foreground the IncomingCallOverlay is already on screen; the
             // notification is for when it isn't (background / locked).
             if (!Session.appInForeground && canNotify()) {
+                @SuppressLint("MissingPermission")
                 NotificationManagerCompat.from(this).notify(CALL_ID, buildCallNotification(call, name))
             }
         } else if (ringingId != null) {
@@ -245,7 +253,7 @@ class ConnectionService : Service() {
     ) = stopCleanly()
 
     private fun stopCleanly() {
-        requested = false
+        controller.markStopped()
         collectorJob?.cancel()
         collectorJob = null
         callJob?.cancel()
@@ -290,6 +298,7 @@ class ConnectionService : Service() {
         return name
     }
 
+    @SuppressLint("MissingPermission")
     private fun notifyMessage(
         chatId: Long,
         title: String,
@@ -307,6 +316,12 @@ class ConnectionService : Service() {
                 openIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+        val now = System.currentTimeMillis()
+        val previousAlert = lastAlertAt[chatId]
+        val silentBurstUpdate = previousAlert != null && (now - previousAlert) < ALERT_COOLDOWN_MS
+        if (!silentBurstUpdate) {
+            lastAlertAt[chatId] = now
+        }
         val notification =
             NotificationCompat
                 .Builder(this, CHANNEL_MESSAGES)
@@ -314,13 +329,31 @@ class ConnectionService : Service() {
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+                .setGroup(GROUP_MESSAGES)
+                .setOnlyAlertOnce(silentBurstUpdate)
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setContentIntent(pending)
                 .build()
-        // One notification per chat (newer messages replace the older bubble).
+        val summary =
+            NotificationCompat
+                .Builder(this, CHANNEL_MESSAGES)
+                .setSmallIcon(R.drawable.ic_stat_notify)
+                .setContentTitle("Авенариус")
+                .setContentText("Новые сообщения")
+                .setGroup(GROUP_MESSAGES)
+                .setGroupSummary(true)
+                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                .setOnlyAlertOnce(true)
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .build()
+        // One notification per chat (newer messages replace the older bubble), grouped under a quiet summary.
         if (canNotify()) {
-            NotificationManagerCompat.from(this).notify(chatId.hashCode(), notification)
+            @SuppressLint("MissingPermission")
+            val mgr = NotificationManagerCompat.from(this)
+            mgr.notify(chatId.hashCode(), notification)
+            mgr.notify(SUMMARY_ID, summary)
         }
     }
 
@@ -361,7 +394,14 @@ class ConnectionService : Service() {
         )
     }
 
-    private fun canNotify(): Boolean = NotificationManagerCompat.from(this).areNotificationsEnabled()
+    private fun canNotify(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        return NotificationManagerCompat.from(this).areNotificationsEnabled()
+    }
 
     override fun onDestroy() {
         collectorJob?.cancel()
@@ -375,9 +415,12 @@ class ConnectionService : Service() {
         private const val CHANNEL_ONGOING = "avenarius_connection"
         private const val CHANNEL_MESSAGES = "avenarius_messages"
         private const val CHANNEL_CALLS = "avenarius_incoming_calls"
+        private const val GROUP_MESSAGES = "com.avenarius.app.MESSAGES"
+        private const val ALERT_COOLDOWN_MS = 3_000L
         private const val ONGOING_ID = 1
+        private const val SUMMARY_ID = 2
 
-        /** Notification id of the ringing-call entry (ids >1 are otherwise chat-id hashes). */
+        /** Notification id of the ringing-call entry (ids >3 are otherwise chat-id hashes). */
         private const val CALL_ID = 3
         private const val REQ_CALL_OPEN = 101
         private const val REQ_CALL_ACCEPT = 102
@@ -387,38 +430,14 @@ class ConnectionService : Service() {
 
         private const val ACTION_STOP = "com.avenarius.app.action.STOP_CONNECTION_SERVICE"
 
-        /** Whether we asked for the service to run (and haven't asked it to stop since). */
-        @Volatile private var requested = false
+        private val controller =
+            ForegroundServiceController(
+                serviceClass = ConnectionService::class.java,
+                actionStop = ACTION_STOP,
+            )
 
-        fun start(context: Context) {
-            val intent = Intent(context, ConnectionService::class.java)
-            // Throws ForegroundServiceStartNotAllowedException when the app may not start a
-            // foreground service right now; MainActivity starts us again when it resumes.
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-                requested = true
-            }
-        }
+        fun start(context: Context) = controller.start(context)
 
-        /**
-         * Stops via a command rather than stopService(): commands are delivered in order,
-         * so a start still in flight (screens flip LOGIN → CODE → LOGIN quickly) reaches
-         * startForeground() before the stop. Stopping it earlier is a DidNotStartInTime failure.
-         */
-        fun stop(context: Context) {
-            if (!requested) return
-            requested = false
-            runCatching {
-                context.startService(Intent(context, ConnectionService::class.java).setAction(ACTION_STOP))
-            }.onFailure {
-                // Not allowed from the background — then the service isn't in the
-                // foreground either (it would make us a foreground app), so plain stop is safe.
-                runCatching { context.stopService(Intent(context, ConnectionService::class.java)) }
-            }
-        }
+        fun stop(context: Context) = controller.stop(context)
     }
 }

@@ -1,6 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
-import org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.time.Duration
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -9,30 +9,40 @@ plugins {
     alias(libs.plugins.composeCompiler)
     alias(libs.plugins.kotlinSerialization)
     alias(libs.plugins.ktlint)
+    jacoco
+}
+
+configure<JacocoPluginExtension> {
+    toolVersion = "0.8.16"
 }
 
 // ktlint: style/format checks. `./gradlew ktlintCheck` to verify, `ktlintFormat`
 // to auto-fix. Rules are tuned in the repo-root .editorconfig.
 ktlint {
     version.set(libs.versions.ktlintTool.get())
-    // Generated sources (e.g. Compose resources' Res.kt) are excluded via the
-    // repo-root .editorconfig (`[**/build/**] ktlint = disabled`).
 }
 
 kotlin {
+    compilerOptions {
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
+
     // ----- Android target (produces the APK) -----
     androidTarget {
-        @OptIn(ExperimentalKotlinGradlePluginApi::class)
         compilerOptions {
             jvmTarget.set(JvmTarget.JVM_11)
         }
     }
 
     // ----- Desktop target (JVM) — reuses everything in commonMain -----
-    jvm("desktop")
+    jvm("desktop") {
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
 
     sourceSets {
-        val desktopMain by getting
+        val desktopMain = getByName("desktopMain")
 
         // Both targets run on the JVM, so plain-JVM helpers (the file-backed blob
         // storage behind AppStorage) are kept in one file and compiled into each,
@@ -66,11 +76,15 @@ kotlin {
         commonTest.dependencies {
             implementation(kotlin("test"))
             implementation(libs.kotlinx.coroutines.test)
+            implementation(libs.ktor.client.mock)
+            @OptIn(org.jetbrains.compose.ExperimentalComposeLibrary::class)
+            implementation(compose.uiTest)
         }
 
         androidMain.dependencies {
             implementation(compose.preview)
             implementation(libs.androidx.activity.compose)
+            implementation(libs.androidx.profileinstaller)
             implementation(libs.ktor.client.okhttp) // Ktor engine for Android
             implementation(libs.androidx.media3.exoplayer) // in-app video playback
             implementation(libs.androidx.media3.ui)
@@ -150,6 +164,7 @@ android {
             // kotlinx-serialization, coroutines) are applied automatically; our extra
             // keeps live in proguard-rules.pro.
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -164,6 +179,18 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+}
+
+dependencies {
+    // Enables function-level Jetpack Compose recomposition slices in Perfetto on debug builds.
+    debugImplementation(libs.androidx.compose.runtime.tracing)
+    debugImplementation(libs.androidx.tracing.perfetto)
+    debugImplementation(libs.androidx.tracing.perfetto.binary)
+    debugImplementation(libs.leakcanary)
 }
 
 // Generate the resource accessors (Res.drawable.*) under a stable, explicit
@@ -183,4 +210,70 @@ compose.desktop {
             packageVersion = "1.0.0"
         }
     }
+}
+
+val desktopTest =
+    tasks.named<Test>("desktopTest") {
+        maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+        timeout.set(Duration.ofSeconds(240))
+    }
+
+tasks.register<JacocoReport>("jacocoDesktopTestReport") {
+    dependsOn(desktopTest)
+    executionData(
+        desktopTest.map {
+            it.extensions.getByType<JacocoTaskExtension>().destinationFile!!
+        },
+    )
+    val desktopMainCompilation =
+        kotlin
+            .jvm("desktop")
+            .compilations
+            .getByName("main")
+    sourceDirectories.setFrom(
+        files(
+            "src/commonMain/kotlin",
+            "src/jvmShared/kotlin",
+            "src/desktopMain/kotlin",
+        ),
+    )
+    classDirectories.setFrom(
+        desktopMainCompilation.output.classesDirs.asFileTree.matching {
+            exclude(
+                "com/avenarius/app/resources/**",
+                "**/ComposableSingletons*",
+                "**/*\$\$serializer*",
+                "**/*\$Companion*",
+                "**/*\$DefaultImpls*",
+                "com/avenarius/app/MainKt*",
+                "com/avenarius/app/debug/**",
+                "**/TlsSocket*",
+                "**/MediaPicker_jvmKt*",
+                "**/VoiceRecorder_jvmKt*",
+                "**/VoiceAudio*",
+                "**/VideoPlayer_jvmKt*",
+                "**/Downloader_jvmKt*",
+                "**/Sharer_jvmKt*",
+                "**/QrScanner_jvmKt*",
+                "**/AppReview_jvmKt*",
+                "**/DeviceContacts_jvmKt*",
+                "**/CallVideoRenderer_jvmKt*",
+                "**/BackHandler_jvmKt*",
+                "**/DynamicColor_jvmKt*",
+                "**/SpreadsheetPlatform_jvmKt*",
+            )
+        },
+    )
+    reports {
+        xml.required.set(true)
+        html.required.set(true)
+        csv.required.set(true)
+    }
+}
+
+// Convenience task matching standard KMP `compileKotlin<Target>` task naming convention.
+tasks.register("compileKotlinAndroid") {
+    group = "build"
+    description = "Compiles Kotlin code for the Android target (debug build)."
+    dependsOn("compileDebugKotlinAndroid")
 }

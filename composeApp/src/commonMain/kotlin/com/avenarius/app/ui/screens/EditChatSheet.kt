@@ -6,28 +6,21 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,9 +37,10 @@ import com.avenarius.app.model.PickedMedia
 import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.components.AppSheet
 import com.avenarius.app.ui.components.Avatar
+import com.avenarius.app.ui.components.ConfirmAlertDialog
 import com.avenarius.app.ui.components.GroupCard
+import com.avenarius.app.ui.components.GroupSwitchRow
 import com.avenarius.app.ui.components.SheetAction
-import com.avenarius.app.ui.components.groupRowDivider
 import com.avenarius.app.ui.rememberSingleImagePickLauncher
 import com.avenarius.app.ui.theme.Spacing
 
@@ -63,7 +57,7 @@ private val GROUP_OPTIONS =
         "MEMBERS_CAN_SEE_PRIVATE_LINK" to "Участники видят ссылку-приглашение",
     )
 
-/** A round photo picker: the picked image, else the current avatar (or a camera glyph when there is none). */
+/** A round photo picker: the picked image, else the current avatar (or initials / camera glyph when there is none). */
 @Composable
 internal fun PhotoPicker(
     picked: PickedMedia?,
@@ -71,6 +65,7 @@ internal fun PhotoPicker(
     name: String,
     size: androidx.compose.ui.unit.Dp,
     onPick: () -> Unit,
+    showInitialsFallback: Boolean = false,
 ) {
     val cs = MaterialTheme.colorScheme
     Box(
@@ -89,7 +84,7 @@ internal fun PhotoPicker(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
-            currentUrl != null -> Avatar(name, currentUrl, size)
+            currentUrl != null || showInitialsFallback -> Avatar(name, currentUrl, size)
             else -> Icon(AppIcons.Camera, contentDescription = "Добавить фото", tint = cs.primary, modifier = Modifier.size(size * 0.45f))
         }
     }
@@ -113,17 +108,13 @@ internal fun EditChatSheet(
     var confirmRevoke by remember { mutableStateOf(false) }
     val pickAvatar = rememberSingleImagePickLauncher { avatar = it }
     if (confirmRevoke) {
-        AlertDialog(
-            onDismissRequest = { confirmRevoke = false },
-            title = { Text("Сбросить ссылку?") },
-            text = { Text("Старая ссылка-приглашение перестанет работать. Вместо неё появится новая.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmRevoke = false
-                    onRevokeLink()
-                }) { Text("Сбросить", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmRevoke = false }) { Text("Отмена") } },
+        ConfirmAlertDialog(
+            onDismiss = { confirmRevoke = false },
+            title = "Сбросить ссылку?",
+            text = "Старая ссылка-приглашение перестанет работать. Вместо неё появится новая.",
+            confirmLabel = "Сбросить",
+            onConfirm = onRevokeLink,
+            danger = true,
         )
     }
     AppSheet(onDismiss) {
@@ -159,19 +150,11 @@ internal fun EditChatSheet(
             if (!chat.isChannel) {
                 GroupCard(modifier = Modifier.padding(horizontal = Spacing.l)) {
                     GROUP_OPTIONS.forEach { (key, label) ->
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .groupRowDivider(Spacing.l)
-                                .toggleable(value = options[key] == true, onValueChange = { on -> options = options + (key to on) })
-                                .heightIn(min = 56.dp)
-                                .padding(horizontal = Spacing.l, vertical = Spacing.s),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                            Spacer(Modifier.width(Spacing.m))
-                            Switch(checked = options[key] == true, onCheckedChange = null)
-                        }
+                        GroupSwitchRow(
+                            label = label,
+                            checked = options[key] == true,
+                            onCheckedChange = { on -> options = options + (key to on) },
+                        )
                     }
                 }
             }

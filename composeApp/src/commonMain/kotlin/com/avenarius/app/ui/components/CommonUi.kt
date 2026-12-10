@@ -2,6 +2,7 @@ package com.avenarius.app.ui.components
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -17,10 +18,12 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -30,6 +33,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -37,7 +41,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -62,9 +65,11 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -121,18 +126,20 @@ internal fun AppSheet(
  * edge reads as "more this way" rather than a clipped label.
  */
 internal fun Modifier.fadingEndScroll(state: ScrollState): Modifier =
-    graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
-        .drawWithContent {
-            drawContent()
-            if (state.canScrollForward) {
-                val fade = 40.dp.toPx()
-                drawRect(
-                    Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - fade, endX = size.width),
-                    topLeft = Offset(size.width - fade, 0f),
-                    blendMode = BlendMode.DstIn,
-                )
-            }
-        }.horizontalScroll(state)
+    graphicsLayer {
+        // Defer state read to Draw phase and allocate an offscreen renderbuffer ONLY while scrollable forward.
+        compositingStrategy = if (state.canScrollForward) CompositingStrategy.Offscreen else CompositingStrategy.Auto
+    }.drawWithContent {
+        drawContent()
+        if (state.canScrollForward) {
+            val fade = 40.dp.toPx()
+            drawRect(
+                Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - fade, endX = size.width),
+                topLeft = Offset(size.width - fade, 0f),
+                blendMode = BlendMode.DstIn,
+            )
+        }
+    }.horizontalScroll(state)
 
 @Composable
 internal fun CenteredSpinner() {
@@ -167,63 +174,77 @@ internal fun LinkedText(
     linkColor: Color = MaterialTheme.colorScheme.primary,
     spans: List<TextSpan> = emptyList(),
     highlight: String? = null,
+    uriHandler: UriHandler = LocalUriHandler.current,
+    onTextLayout: (TextLayoutResult) -> Unit = {},
 ) {
     // Open links via our safe handler so an unhandled scheme (mailto: with no email
     // app, etc.) can't crash the app.
-    val uriHandler = LocalUriHandler.current
+    val currentOnInternalLink by rememberUpdatedState(onInternalLink)
+    val currentUriHandler by rememberUpdatedState(uriHandler)
     val onLink =
-        LinkInteractionListener { link ->
-            (link as? LinkAnnotation.Url)?.url?.let { url ->
-                if (onInternalLink?.invoke(url) != true) uriHandler.openUriSafely(url)
+        remember {
+            LinkInteractionListener { link ->
+                (link as? LinkAnnotation.Url)?.url?.let { url ->
+                    if (currentOnInternalLink?.invoke(url) != true) currentUriHandler.openUriSafely(url)
+                }
             }
         }
     val annotated =
         remember(text, linkColor, onLink, spans, highlight) {
-            val linkStyles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-            buildAnnotatedString {
-                var last = 0
-                for (m in UrlRegex.findAll(text)) {
-                    if (m.range.first > last) append(text.substring(last, m.range.first))
-                    val raw = m.value
-                    val url =
-                        when {
-                            raw.startsWith("http", ignoreCase = true) -> raw
-                            raw.startsWith("mailto:", ignoreCase = true) -> raw
-                            raw.contains("@") && !raw.contains("/") -> "mailto:$raw"
-                            else -> "https://$raw"
+            val checkUrls = text.contains('.') || text.contains(':')
+            if (!checkUrls && spans.isEmpty() && highlight.isNullOrBlank()) {
+                AnnotatedString(text)
+            } else {
+                val linkStyles = TextLinkStyles(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                buildAnnotatedString {
+                    if (checkUrls) {
+                        var last = 0
+                        for (m in UrlRegex.findAll(text)) {
+                            if (m.range.first > last) append(text.substring(last, m.range.first))
+                            val raw = m.value
+                            val url =
+                                when {
+                                    raw.startsWith("http", ignoreCase = true) -> raw
+                                    raw.startsWith("mailto:", ignoreCase = true) -> raw
+                                    raw.contains("@") && !raw.contains("/") -> "mailto:$raw"
+                                    else -> "https://$raw"
+                                }
+                            withLink(LinkAnnotation.Url(url, linkStyles, linkInteractionListener = onLink)) { append(raw) }
+                            last = m.range.last + 1
                         }
-                    withLink(LinkAnnotation.Url(url, linkStyles, linkInteractionListener = onLink)) { append(raw) }
-                    last = m.range.last + 1
-                }
-                if (last < text.length) append(text.substring(last))
-                // The pieces above reproduce [text] exactly, so the server's offsets apply as they are.
-                for (span in spans) {
-                    val start = span.from.coerceIn(0, text.length)
-                    val end = (span.from + span.length).coerceIn(start, text.length)
-                    if (start == end) continue
-                    spanStyleOf(span.type)?.let { addStyle(it, start, end) }
-                    when (span.type) {
-                        "LINK" ->
-                            span.url?.let {
-                                addLink(
-                                    LinkAnnotation.Url(it, linkStyles, linkInteractionListener = onLink),
-                                    start,
-                                    end,
-                                )
-                            }
+                        if (last < text.length) append(text.substring(last))
+                    } else {
+                        append(text)
                     }
-                }
-                if (!highlight.isNullOrBlank()) {
-                    var at = text.indexOf(highlight, ignoreCase = true)
-                    while (at >= 0) {
-                        // A highlighter's amber with dark ink: reads on accent and neutral bubbles alike.
-                        addStyle(SpanStyle(background = Color(0xFFFFD54F), color = Color(0xFF1A1A1A)), at, at + highlight.length)
-                        at = text.indexOf(highlight, at + highlight.length, ignoreCase = true)
+                    // The pieces above reproduce [text] exactly, so the server's offsets apply as they are.
+                    for (span in spans) {
+                        val start = span.from.coerceIn(0, text.length)
+                        val end = (span.from + span.length).coerceIn(start, text.length)
+                        if (start == end) continue
+                        spanStyleOf(span.type)?.let { addStyle(it, start, end) }
+                        when (span.type) {
+                            "LINK" ->
+                                span.url?.let {
+                                    addLink(
+                                        LinkAnnotation.Url(it, linkStyles, linkInteractionListener = onLink),
+                                        start,
+                                        end,
+                                    )
+                                }
+                        }
+                    }
+                    if (!highlight.isNullOrBlank()) {
+                        var at = text.indexOf(highlight, ignoreCase = true)
+                        while (at >= 0) {
+                            // A highlighter's amber with dark ink: reads on accent and neutral bubbles alike.
+                            addStyle(SpanStyle(background = Color(0xFFFFD54F), color = Color(0xFF1A1A1A)), at, at + highlight.length)
+                            at = text.indexOf(highlight, at + highlight.length, ignoreCase = true)
+                        }
                     }
                 }
             }
         }
-    Text(annotated, style = style, color = color)
+    Text(annotated, style = style, color = color, onTextLayout = onTextLayout)
 }
 
 /** How a formatting run of [type] is drawn; null for runs with no look of their own (links, mentions). */
@@ -256,24 +277,49 @@ internal fun Avatar(
     onClick: (() -> Unit)? = null,
     online: Boolean = false,
 ) {
-    Box(Modifier.size(size)) {
-        var mod = Modifier.size(size).clip(CircleShape).background(avatarColor(name))
-        if (onClick != null) mod = mod.clickable(onClick = onClick)
-        if (!url.isNullOrBlank()) {
-            AsyncImage(model = url, contentDescription = name, contentScale = ContentScale.Crop, modifier = mod)
-        } else {
-            Box(mod, contentAlignment = Alignment.Center) {
-                Text(
-                    initials(name),
-                    color = Color.White,
-                    // Sized from the circle, not the user's font scale, so two letters always fit.
-                    fontSize = with(LocalDensity.current) { (size * 0.38f).toSp() },
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            }
+    val fill = avatarColor(name)
+    if (online) {
+        Box(Modifier.size(size)) {
+            AvatarContent(name, url, size, fill, onClick)
+            OnlineDot(size, Modifier.align(Alignment.BottomEnd))
         }
-        if (online) OnlineDot(size, Modifier.align(Alignment.BottomEnd))
+    } else {
+        AvatarContent(name, url, size, fill, onClick)
+    }
+}
+
+@Composable
+private fun AvatarContent(
+    name: String,
+    url: String?,
+    size: Dp,
+    fill: Color,
+    onClick: (() -> Unit)?,
+) {
+    if (!url.isNullOrBlank()) {
+        val imageMod =
+            Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(fill)
+                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+        AsyncImage(model = url, contentDescription = name, contentScale = ContentScale.Crop, modifier = imageMod)
+    } else {
+        val initialsMod =
+            Modifier
+                .size(size)
+                .background(fill, CircleShape)
+                .then(if (onClick != null) Modifier.clip(CircleShape).clickable(onClick = onClick) else Modifier)
+        Box(initialsMod, contentAlignment = Alignment.Center) {
+            Text(
+                initials(name),
+                color = Color.White,
+                // Sized from the circle, not the user's font scale, so two letters always fit.
+                fontSize = with(LocalDensity.current) { (size * 0.38f).toSp() },
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -285,10 +331,10 @@ internal fun OnlineDot(
 ) {
     val ring = avatarSize * 0.30f
     Box(
-        modifier.size(ring).clip(CircleShape).background(MaterialTheme.colorScheme.surface),
+        modifier.size(ring).background(MaterialTheme.colorScheme.surface, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        Box(Modifier.size(ring * 0.7f).clip(CircleShape).background(MaterialTheme.colorScheme.primary))
+        Box(Modifier.size(ring * 0.7f).background(MaterialTheme.colorScheme.primary, CircleShape))
     }
 }
 
@@ -569,12 +615,14 @@ internal fun QuickAction(
     }
 }
 
-/** One action row of a bottom sheet. */
+/** One action row of a bottom sheet or context menu. */
 @Composable
 internal fun SheetAction(
     icon: Painter,
     label: String,
     danger: Boolean = false,
+    horizontalPadding: Dp = Spacing.xl,
+    minHeight: Dp = 56.dp,
     onClick: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -583,12 +631,140 @@ internal fun SheetAction(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .heightIn(min = 56.dp)
-            .padding(horizontal = Spacing.xl, vertical = Spacing.s),
+            .heightIn(min = minHeight)
+            .padding(horizontal = horizontalPadding, vertical = Spacing.s),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(Spacing.l),
     ) {
         Icon(icon, contentDescription = null, tint = if (danger) cs.error else cs.onSurfaceVariant, modifier = Modifier.size(24.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = color)
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge, color = color)
     }
+}
+
+/** A standard confirmation dialog. */
+@Composable
+internal fun ConfirmAlertDialog(
+    title: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    text: String? = null,
+    confirmLabel: String = "Удалить",
+    dismissLabel: String = "Отмена",
+    danger: Boolean = false,
+    confirmColor: Color = if (danger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+    content: (@Composable () -> Unit)? = null,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text =
+            if (text != null || content != null) {
+                {
+                    Column {
+                        if (text != null) Text(text)
+                        content?.invoke()
+                    }
+                }
+            } else {
+                null
+            },
+        confirmButton = {
+            TextButton(onClick = {
+                onDismiss()
+                onConfirm()
+            }) { Text(confirmLabel, color = confirmColor) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(dismissLabel) }
+        },
+    )
+}
+
+/** An iconless switch row inside a [GroupCard] (e.g. for sheet settings). */
+@Composable
+internal fun GroupSwitchRow(
+    label: String,
+    checked: Boolean,
+    modifier: Modifier = Modifier,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier
+            .fillMaxWidth()
+            .groupRowDivider(Spacing.l)
+            .toggleable(value = checked, onValueChange = onCheckedChange)
+            .heightIn(min = 56.dp)
+            .padding(horizontal = Spacing.l, vertical = Spacing.s),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
+        Spacer(Modifier.width(Spacing.m))
+        Switch(checked = checked, onCheckedChange = null)
+    }
+}
+
+/** A centered 28.dp progress indicator for sheets and tabs. */
+@Composable
+internal fun SheetLoadingSpinner(
+    modifier: Modifier = Modifier,
+    strokeWidth: Dp = 2.5.dp,
+) {
+    Box(modifier.fillMaxWidth().padding(Spacing.xl), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = strokeWidth)
+    }
+}
+
+/** Circular selection indicator: primary-filled with a check mark when [checked], else an outlined ring. */
+@Composable
+internal fun SelectionCircle(
+    checked: Boolean,
+    size: Dp = 24.dp,
+    checkedContentDescription: String? = null,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    Box(
+        modifier
+            .size(size)
+            .clip(CircleShape)
+            .then(
+                if (checked) {
+                    Modifier.background(cs.primary)
+                } else {
+                    Modifier.border(1.5.dp, cs.outline, CircleShape)
+                },
+            ),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (checked) {
+            Icon(
+                AppIcons.Delivered,
+                contentDescription = checkedContentDescription,
+                tint = cs.onPrimary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+/** Compact tonal pill showing a contact's or participant's resolved district (`Район`). */
+@Composable
+internal fun DistrictBadge(
+    district: String,
+    modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    Text(
+        text = district,
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.Medium,
+        color = cs.onPrimaryContainer,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier =
+            modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(cs.primaryContainer)
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+    )
 }

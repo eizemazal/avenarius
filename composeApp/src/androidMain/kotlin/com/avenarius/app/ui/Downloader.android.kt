@@ -7,12 +7,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
-import android.widget.Toast
 import com.avenarius.app.Session
+import com.avenarius.app.util.sanitizeFileName
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -39,7 +37,7 @@ actual suspend fun downloadToDevice(
     val resolvedMime = mimeOf(safeName, mime)
     // Quiet when the caller draws its own progress — see the expect declaration.
     val announce = onProgress == null
-    if (announce) mainToast(context, "Загрузка: $safeName")
+    if (announce) showMainThreadToast(context, "Загрузка: $safeName")
     return withContext(Dispatchers.IO) {
         val result =
             runCatching {
@@ -50,10 +48,10 @@ actual suspend fun downloadToDevice(
                 }
             }
         result
-            .onSuccess { if (announce) mainToast(context, "Сохранено в «Загрузки»: $safeName") }
+            .onSuccess { if (announce) showMainThreadToast(context, "Сохранено в «Загрузки»: $safeName") }
             .onFailure {
                 if (!announce) throw it
-                mainToast(context, "Не удалось сохранить файл")
+                showMainThreadToast(context, "Не удалось сохранить файл")
             }
         result.getOrNull()
     }
@@ -84,26 +82,10 @@ actual suspend fun openDownloadedFile(
         context.startActivity(intent)
         true
     } catch (e: ActivityNotFoundException) {
-        mainToast(context, "Нет приложения для этого файла")
+        showMainThreadToast(context, "Нет приложения для этого файла")
         false
     }
 }
-
-/**
- * Strips what mustn't reach the file system — or the extension check that decides
- * which app can open the file. Names arrive from the server and have been seen
- * wrapped in quotes, which turned ".pdf" into ".pdf\"" and left the phone with no
- * idea what the file was.
- */
-private fun sanitizeFileName(fileName: String): String =
-    fileName
-        .trim()
-        .removeSurrounding("\"")
-        .replace('/', '_')
-        .replace('\\', '_')
-        .filter { it.code >= 0x20 }
-        .trim()
-        .ifBlank { "file" }
 
 /** The MIME type for [fileName]'s extension, falling back to [fallback]. */
 private fun mimeOf(
@@ -183,14 +165,5 @@ private fun InputStream.copyReporting(
         output.write(buffer, 0, read)
         copied += read
         onProgress((copied.toFloat() / totalBytes).coerceIn(0f, 1f))
-    }
-}
-
-private fun mainToast(
-    context: Context,
-    message: String,
-) {
-    Handler(Looper.getMainLooper()).post {
-        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
     }
 }

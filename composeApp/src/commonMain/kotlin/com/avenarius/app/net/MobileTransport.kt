@@ -22,6 +22,39 @@ class RequestTimeoutException(
     message: String,
 ) : RuntimeException(message)
 
+/** Packet-level Max transport abstraction, enabling fake transports in [MaxClient] tests. */
+interface PacketTransport {
+    val host: String
+    val events: SharedFlow<Pair<Int, JsonObject>>
+    val drops: SharedFlow<Unit>
+    val isConnected: Boolean
+
+    suspend fun connect()
+
+    fun startPing(intervalMs: Long = 30_000)
+
+    fun disconnect()
+
+    suspend fun request(
+        opcode: Int,
+        payload: JsonObject,
+        timeoutMs: Long = 30_000,
+    ): JsonObject
+
+    suspend fun requestRaw(
+        opcode: Int,
+        ver: Int,
+        flag: Int,
+        payload: ByteArray,
+        timeoutMs: Long = 30_000,
+    ): JsonObject
+
+    suspend fun notify(
+        opcode: Int,
+        payload: JsonObject,
+    )
+}
+
 /**
  * The Max "mobile" transport: a raw TLS connection carrying length-prefixed,
  * MessagePack-encoded, optionally LZ4-compressed frames.
@@ -34,16 +67,15 @@ class RequestTimeoutException(
  * Lives in commonMain — the only platform-specific dependency is [TlsSocket].
  */
 class MobileTransport(
-    val host: String = "api.oneme.ru",
+    override val host: String = "api.oneme.ru",
     private val port: Int = 443,
-) {
+    private val socket: RawSocket = TlsSocket(host, port),
+) : PacketTransport {
     private companion object {
         // Packet types (the high byte of the header's cmd field).
         const val PACKET_RESPONSE = 1
         const val PACKET_ERROR = 3
     }
-
-    private val socket = TlsSocket(host, port)
 
     // A stray throwable in a background coroutine must never crash the app, so the
     // scope swallows uncaught exceptions (each coroutine also handles its own).
@@ -80,15 +112,15 @@ class MobileTransport(
 
     /** Server-pushed frames as (opcode, payload). */
     private val _events = MutableSharedFlow<Pair<Int, JsonObject>>(extraBufferCapacity = 64)
-    val events: SharedFlow<Pair<Int, JsonObject>> = _events
+    override val events: SharedFlow<Pair<Int, JsonObject>> = _events
 
     /** Emitted when the connection drops unexpectedly (not via [disconnect]). */
     private val _drops = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
-    val drops: SharedFlow<Unit> = _drops
+    override val drops: SharedFlow<Unit> = _drops
 
-    val isConnected: Boolean get() = connected
+    override val isConnected: Boolean get() = connected
 
-    suspend fun connect() {
+    override suspend fun connect() {
         if (connected) return
         socket.connect()
         seq = 0 // fresh connection -> fresh seq sequence
@@ -100,7 +132,7 @@ class MobileTransport(
         readerJob = scope.launch { readLoop(myGeneration) }
     }
 
-    fun startPing(intervalMs: Long = 30_000) {
+    override fun startPing(intervalMs: Long) {
         if (pingJob != null) return
         pingJob =
             scope.launch {
@@ -126,7 +158,7 @@ class MobileTransport(
             }
     }
 
-    fun disconnect() {
+    override fun disconnect() {
         generation++ // supersede the current reader so it won't emit a drop
         connected = false
         pingJob?.cancel()
@@ -168,10 +200,10 @@ class MobileTransport(
     }
 
     /** Sends a request and suspends until the reply with the same seq arrives. */
-    suspend fun request(
+    override suspend fun request(
         opcode: Int,
         payload: JsonObject,
-        timeoutMs: Long = 30_000,
+        timeoutMs: Long,
     ): JsonObject =
         awaitReply(timeoutMs) { mySeq ->
             socket.write(encodeFrame(ver = 11, cmd = 0, seq = mySeq, opcode = opcode, payload = payload))
@@ -183,12 +215,12 @@ class MobileTransport(
      * framing (ver=10, flag 0x01, a `f0 7c`-prefixed body carrying the binary `mode`
      * attestation) — a shape [MsgPack] and the default framing can't produce.
      */
-    suspend fun requestRaw(
+    override suspend fun requestRaw(
         opcode: Int,
         ver: Int,
         flag: Int,
         payload: ByteArray,
-        timeoutMs: Long = 30_000,
+        timeoutMs: Long,
     ): JsonObject =
         awaitReply(timeoutMs) { mySeq ->
             socket.write(encodeRawFrame(ver = ver, seq = mySeq, opcode = opcode, flag = flag, payload = payload))
@@ -200,7 +232,7 @@ class MobileTransport(
      * answer: registering a pending waiter for it would only leak until timeout.
      * If the server does echo a reply, the read loop routes it to [events] (unconsumed).
      */
-    suspend fun notify(
+    override suspend fun notify(
         opcode: Int,
         payload: JsonObject,
     ) {

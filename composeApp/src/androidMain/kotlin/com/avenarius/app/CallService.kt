@@ -109,42 +109,20 @@ class CallService : Service() {
 
         private const val ACTION_STOP = "com.avenarius.app.action.STOP_CALL_SERVICE"
 
-        /** Whether we asked for the service to run (and haven't asked it to stop since). */
-        @Volatile private var requested = false
+        private val controller =
+            ForegroundServiceController(
+                serviceClass = CallService::class.java,
+                actionStop = ACTION_STOP,
+            )
 
         fun start(context: Context) {
             // Without mic or camera permission (the user declined) the service could not
             // legally go foreground — and once startForegroundService() is called it must.
             // So don't start it at all; the call itself works without it.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && grantedCaptureTypes(context) == 0) return
-            val intent = Intent(context, CallService::class.java)
-            // startForegroundService itself throws (ForegroundServiceStartNotAllowed) when
-            // the app isn't allowed to start one right now; the call works without it.
-            runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
-                }
-                requested = true
-            }
+            controller.start(context)
         }
 
-        /**
-         * Stops via a command rather than stopService(): commands are delivered in order,
-         * so a start that hasn't been handled yet still reaches startForeground() first.
-         * Stopping it before that point is itself a DidNotStartInTime failure.
-         */
-        fun stop(context: Context) {
-            if (!requested) return
-            requested = false
-            runCatching {
-                context.startService(Intent(context, CallService::class.java).setAction(ACTION_STOP))
-            }.onFailure {
-                // Not allowed from the background — then the service isn't in the
-                // foreground either (it would make us a foreground app), so plain stop is safe.
-                runCatching { context.stopService(Intent(context, CallService::class.java)) }
-            }
-        }
+        fun stop(context: Context) = controller.stop(context)
     }
 }

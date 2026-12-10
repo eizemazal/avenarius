@@ -8,23 +8,34 @@ import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.ReportDrawnWhen
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.avenarius.app.model.CallStatus
 import com.avenarius.app.ui.App
 import com.avenarius.app.ui.AppViewModel
 import com.avenarius.app.ui.Screen
 import com.avenarius.app.ui.readSharedMedia
 import com.avenarius.app.ui.theme.isDark
 import com.avenarius.app.ui.theme.lightStatusBarIcons
+import com.avenarius.app.ui.theme.themeModeOf
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
@@ -61,107 +72,167 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val vm: AppViewModel = viewModel { AppViewModel(Session.prefs, Session.client, callSession = Session.callSession) }
-            val state by vm.state.collectAsStateWithLifecycle()
-            // System-bar icons follow the app's theme, not the OS one: otherwise a light app
-            // theme on a dark phone gets white, invisible status-bar icons.
-            val dark = state.theme.isDark()
-            val lightIcons = dark || lightStatusBarIcons.value
-            LaunchedEffect(dark, lightIcons) {
-                fun style(darkBar: Boolean) =
-                    if (darkBar) {
-                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-                    } else {
-                        SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
-                    }
-                enableEdgeToEdge(style(lightIcons), style(dark))
-            }
+            SystemBarEffect(vm)
+            ActivityStateEffects(vm)
+            ReportStartupDrawn(vm)
+            App(vm)
+        }
+    }
 
-            // Mirror UI state the background service needs (to suppress notifications
-            // for the open chat, and to label notifications with sender names).
-            LaunchedEffect(state.currentChat?.id) { Session.openChatId = state.currentChat?.id }
-            LaunchedEffect(state.contacts) { Session.contacts = state.contacts }
-            LaunchedEffect(state.chats) {
-                Session.chatInfo = state.chats.associate { it.id to ChatBrief(it.title, it.isDialog, it.muted) }
-            }
+    @Composable
+    private fun ReportStartupDrawn(vm: AppViewModel) {
+        val readyFlow = remember(vm) { vm.state.map { it.screen != Screen.LOADING }.distinctUntilChanged() }
+        val ready by readyFlow.collectAsStateWithLifecycle(initialValue = false)
+        ReportDrawnWhen { ready }
+    }
 
-            // Keep the foreground service (and thus the live connection) running
-            // from the moment an auth session exists (CODE screen) through the chat
-            // screens — NOT just after login. Otherwise backgrounding while waiting
-            // for the SMS suspends the connection and the auth session is lost.
-            LaunchedEffect(state.screen, state.demoMode) {
-                // The offline demo session has no real connection to keep alive.
-                if (state.demoMode) {
-                    ConnectionService.stop(this@MainActivity)
-                    return@LaunchedEffect
+    @Composable
+    private fun SystemBarEffect(vm: AppViewModel) {
+        val themeFlow = remember(vm) { vm.state.map { it.theme }.distinctUntilChanged() }
+        val initialTheme = remember { themeModeOf(Session.prefs.theme) }
+        val theme by themeFlow.collectAsStateWithLifecycle(initialValue = initialTheme)
+        // System-bar icons follow the app's theme, not the OS one: otherwise a light app
+        // theme on a dark phone gets white, invisible status-bar icons.
+        val dark = theme.isDark()
+        val lightIcons = dark || lightStatusBarIcons.value
+        LaunchedEffect(dark, lightIcons) {
+            fun style(darkBar: Boolean) =
+                if (darkBar) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
                 }
-                when (state.screen) {
-                    Screen.CODE, Screen.PASSWORD, Screen.PASSWORD_RESTORE, Screen.REGISTER, Screen.CHATS, Screen.CHAT,
-                    Screen.USER, Screen.SHARE_PICK, Screen.ABOUT, Screen.EDIT_PROFILE, Screen.GROUP, Screen.TWOFA,
-                    -> ConnectionService.start(this@MainActivity)
-                    Screen.LOGIN, Screen.LOGIN_RESTRICTED, Screen.LOADING -> ConnectionService.stop(this@MainActivity)
-                }
-            }
+            enableEdgeToEdge(style(lightIcons), style(dark))
+        }
+    }
 
-            // While a call is live, request mic/camera and run the call foreground
-            // service so capture survives backgrounding; stop it when the call ends.
-            val callActive = state.call != null && state.call?.status != com.avenarius.app.model.CallStatus.ENDED
-            LaunchedEffect(callActive) {
-                callInProgress = callActive
-                if (callActive) {
-                    // Request both mic and camera for any call — video can be switched on
-                    // mid-call, so the camera permission is needed even for an "audio" call.
-                    val needed =
-                        buildList {
-                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) !=
-                                android.content.pm.PackageManager.PERMISSION_GRANTED
-                            ) {
-                                add(Manifest.permission.RECORD_AUDIO)
+    @Composable
+    private fun ActivityStateEffects(vm: AppViewModel) {
+        val lifecycleOwner = LocalLifecycleOwner.current
+        LaunchedEffect(vm, lifecycleOwner) {
+            lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // Mirror UI state the background service needs (to suppress notifications
+                // for the open chat, and to label notifications with sender names).
+                launch {
+                    vm.state
+                        .map { it.currentChat?.id }
+                        .distinctUntilChanged()
+                        .collect { Session.openChatId = it }
+                }
+                launch {
+                    vm.state
+                        .map { it.contacts }
+                        .distinctUntilChanged()
+                        .collect { Session.contacts = it }
+                }
+                launch {
+                    vm.state
+                        .map { it.chats }
+                        .distinctUntilChanged()
+                        .collect { chats ->
+                            Session.chatInfo = chats.associate { it.id to ChatBrief(it.title, it.isDialog, it.muted) }
+                        }
+                }
+                // Keep the foreground service (and thus the live connection) running
+                // from the moment an auth session exists (CODE screen) through the chat
+                // screens — NOT just after login. Otherwise backgrounding while waiting
+                // for the SMS suspends the connection and the auth session is lost.
+                launch {
+                    vm.state
+                        .map { it.screen to it.demoMode }
+                        .distinctUntilChanged()
+                        .collect { (screen, demoMode) ->
+                            // The offline demo session has no real connection to keep alive.
+                            if (demoMode) {
+                                ConnectionService.stop(this@MainActivity)
+                                return@collect
                             }
-                            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) !=
-                                android.content.pm.PackageManager.PERMISSION_GRANTED
-                            ) {
-                                add(Manifest.permission.CAMERA)
+                            when (screen) {
+                                Screen.CODE, Screen.PASSWORD, Screen.PASSWORD_RESTORE, Screen.REGISTER, Screen.CHATS,
+                                Screen.CHAT, Screen.USER, Screen.SHARE_PICK, Screen.ABOUT, Screen.EDIT_PROFILE,
+                                Screen.GROUP, Screen.TWOFA,
+                                -> ConnectionService.start(this@MainActivity)
+                                Screen.LOGIN, Screen.LOGIN_RESTRICTED, Screen.LOADING ->
+                                    ConnectionService.stop(this@MainActivity)
                             }
                         }
-                    if (needed.isNotEmpty()) callPermissions.launch(needed.toTypedArray()) else CallService.start(this@MainActivity)
-                } else {
-                    CallService.stop(this@MainActivity)
                 }
-            }
-
-            // Open a chat when launched/resumed from a message notification.
-            val pendingChat by openChatRequests.collectAsStateWithLifecycle()
-            LaunchedEffect(pendingChat) {
-                pendingChat?.let {
-                    vm.openChatById(it)
-                    openChatRequests.value = null
+                // While a call is live, bind hardware volume keys to STREAM_VOICE_CALL, request
+                // mic/camera, and run the call foreground service so capture survives backgrounding.
+                launch {
+                    vm.state
+                        .map { it.call != null && it.call.status != CallStatus.ENDED }
+                        .distinctUntilChanged()
+                        .collect { callActive ->
+                            callInProgress = callActive
+                            volumeControlStream =
+                                if (callActive) {
+                                    android.media.AudioManager.STREAM_VOICE_CALL
+                                } else {
+                                    android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+                                }
+                            if (callActive) {
+                                // Request both mic and camera for any call — video can be switched on
+                                // mid-call, so the camera permission is needed even for an "audio" call.
+                                val needed =
+                                    buildList {
+                                        if (ContextCompat.checkSelfPermission(
+                                                this@MainActivity,
+                                                Manifest.permission.RECORD_AUDIO,
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            add(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                        if (ContextCompat.checkSelfPermission(
+                                                this@MainActivity,
+                                                Manifest.permission.CAMERA,
+                                            ) != PackageManager.PERMISSION_GRANTED
+                                        ) {
+                                            add(Manifest.permission.CAMERA)
+                                        }
+                                    }
+                                if (needed.isNotEmpty()) {
+                                    callPermissions.launch(needed.toTypedArray())
+                                } else {
+                                    CallService.start(this@MainActivity)
+                                }
+                            } else {
+                                CallService.stop(this@MainActivity)
+                            }
+                        }
                 }
-            }
-
-            // Media shared in from another app: read the bytes, then show the chat picker.
-            val pendingShare by shareRequests.collectAsStateWithLifecycle()
-            LaunchedEffect(pendingShare) {
-                val uris = pendingShare ?: return@LaunchedEffect
-                // NB: don't null out shareRequests here — it's this effect's key, so
-                // mutating it would cancel us mid-read. Clear it only after we're done.
-                val media =
-                    withContext(Dispatchers.IO) {
-                        uris.mapNotNull { runCatching { readSharedMedia(this@MainActivity, it) }.getOrNull() }
+                // Open a chat when launched/resumed from a message notification.
+                launch {
+                    openChatRequests.collect { chatId ->
+                        if (chatId != null) {
+                            vm.openChatById(chatId)
+                            openChatRequests.value = null
+                        }
                     }
-                if (media.isNotEmpty()) vm.beginShare(media)
-                shareRequests.value = null
-            }
-
-            // A max.ru link tapped in another app.
-            val pendingLink by linkRequests.collectAsStateWithLifecycle()
-            LaunchedEffect(pendingLink) {
-                pendingLink?.let {
-                    vm.openLink(it)
-                    linkRequests.value = null
+                }
+                // Media shared in from another app: read the bytes, then show the chat picker.
+                launch {
+                    shareRequests.collect { uris ->
+                        if (uris != null) {
+                            val media =
+                                withContext(Dispatchers.IO) {
+                                    uris.mapNotNull { runCatching { readSharedMedia(this@MainActivity, it) }.getOrNull() }
+                                }
+                            if (media.isNotEmpty()) vm.beginShare(media)
+                            shareRequests.value = null
+                        }
+                    }
+                }
+                // A max.ru link tapped in another app.
+                launch {
+                    linkRequests.collect { url ->
+                        if (url != null) {
+                            vm.openLink(url)
+                            linkRequests.value = null
+                        }
+                    }
                 }
             }
-
-            App(vm)
         }
     }
 

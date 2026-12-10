@@ -27,6 +27,15 @@ class Lz4Test {
     }
 
     @Test
+    fun nonOverlappingFastBlockMatch() {
+        // 6 literals "ABCDEF", then non-overlapping match offset=6, matchLen=4+2=6 -> "ABCDEFABCDEF".
+        assertEquals(
+            "ABCDEFABCDEF",
+            decode(0x62, 'A'.code, 'B'.code, 'C'.code, 'D'.code, 'E'.code, 'F'.code, 0x06, 0x00),
+        )
+    }
+
+    @Test
     fun emptyBlock() {
         assertEquals("", Lz4.decompressBlock(ByteArray(0)).decodeToString())
     }

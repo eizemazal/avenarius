@@ -6,33 +6,20 @@ import com.avenarius.app.model.CallKind
 import com.avenarius.app.model.CallSetup
 import com.avenarius.app.model.Chat
 import com.avenarius.app.model.ChatFolder
-import com.avenarius.app.model.ContactCard
-import com.avenarius.app.model.FileAttach
-import com.avenarius.app.model.GeoPoint
 import com.avenarius.app.model.IncomingCall
-import com.avenarius.app.model.LinkPreview
-import com.avenarius.app.model.MediaAttach
 import com.avenarius.app.model.MediaContent
-import com.avenarius.app.model.MediaType
 import com.avenarius.app.model.Message
-import com.avenarius.app.model.MessageStatus
 import com.avenarius.app.model.OutAttach
 import com.avenarius.app.model.Poll
-import com.avenarius.app.model.PollAnswer
 import com.avenarius.app.model.Reaction
-import com.avenarius.app.model.ReplyInfo
 import com.avenarius.app.model.SearchResult
-import com.avenarius.app.model.ServiceEvent
 import com.avenarius.app.model.Sticker
-import com.avenarius.app.model.StickerSet
 import com.avenarius.app.model.StickerShelf
 import com.avenarius.app.model.TextSpan
 import com.avenarius.app.model.UserInfo
-import com.avenarius.app.model.VoiceAttach
 import com.avenarius.app.model.previewLabel
 import com.avenarius.app.ui.nowMillis
 import io.ktor.client.HttpClient
-import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.onUpload
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.HttpRequestBuilder
@@ -56,6 +43,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.first
@@ -66,9 +55,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -83,870 +72,12 @@ import kotlinx.serialization.json.putJsonObject
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-/** A server push that [messageIds] were deleted in [chatId] (NOTIF_MSG_DELETE). */
-data class MessageDeletion(
-    val chatId: Long,
-    val messageIds: List<String>,
-)
-
-/** A read-mark update: [userId] has read everything up to [mark] (ms) in [chatId]. */
-data class ReadMark(
-    val chatId: Long,
-    val userId: Long,
-    val mark: Long,
-)
-
-/**
- * Account privacy (CONFIG `settings.user`); the "who" fields are [ALL], [CONTACTS] or
- * [NOBODY] (the server takes only the first two for [searchByPhone]).
- */
-data class Privacy(
-    val searchByPhone: String = ALL,
-    val incomingCall: String = ALL,
-    val chatsInvite: String = ALL,
-    /** Server `HIDDEN`: hide our online status. */
-    val hideOnline: Boolean = false,
-    val showReadMarks: Boolean = true,
-) {
-    companion object {
-        const val ALL = "ALL"
-        const val CONTACTS = "CONTACTS"
-
-        /** What the official client writes for "nobody"; the server may answer `NOBODY` too. */
-        const val NOBODY = "_NONE_"
-    }
-}
-
-/**
- * A user's presence (sync reply or push, opcode 132). [status]: 1 online, 2 "recently",
- * 3 "long ago" (last seen hidden); absent means [seen] (epoch seconds) is exact.
- */
-data class Presence(
-    val userId: Long,
-    val online: Boolean,
-    val seen: Long? = null,
-    val status: Int? = null,
-)
-
-/** [userId] is typing in [chatId] (server push NOTIF_TYPING, opcode 129). */
-data class TypingEvent(
-    val chatId: Long,
-    val userId: Long,
-)
-
-/** A recovery code was sent to the account's e-mail (reply to AUTH_VERIFY_EMAIL). */
-data class EmailCodeInfo(
-    /** Digits in the code, when the server says. */
-    val codeLength: Int?,
-    /** How long before another code may be requested. */
-    val resendAfterMs: Long,
-)
-
-/** State of the account's login password (2FA), from AUTH_2FA_DETAILS. Nulls = unknown. */
-data class TwoFaDetails(
-    val enabled: Boolean?,
-    val hint: String?,
-    /** Masked recovery e-mail, if one is linked. */
-    val email: String?,
-)
-
-/**
- * A live reaction-count change for a message (server push, opcode 155). The push
- * carries only aggregate counts (no "did I react"), so [reactions] always has
- * `mine = false`; the ViewModel re-derives our own reaction from local state.
- */
-data class ReactionUpdate(
-    val chatId: Long,
-    val messageId: String,
-    val reactions: List<Reaction>,
-)
-
-/** Result of submitting an SMS code. */
-sealed interface CodeResult {
-    data class Success(
-        val loginToken: String,
-    ) : CodeResult
-
-    data class NeedPassword(
-        val trackId: String,
-        val hint: String?,
-        /** Masked recovery e-mail, if the account has one (for the "forgot password" hint). */
-        val email: String? = null,
-    ) : CodeResult
-
-    /** This phone has no account yet — registration (a name) is required. */
-    data object NeedRegister : CodeResult
-
-    /**
-     * The code was accepted, but the server refuses to sign this device in until the
-     * account has a login password — and none is set. It can only be created from a
-     * device that is already signed in (the official client shows the same dead end).
-     */
-    data object PasswordRequiredNotSet : CodeResult
-}
-
-/** The server rejected our login token outright: the session is dead, re-login is required. */
-class AuthRejectedException(
-    message: String,
-) : RuntimeException(message)
-
-/**
- * The server won't sign this device in until the account has a login password (2FA).
- * [serverText] is the server's own wording, shown as a detail under our explanation.
- */
-class PasswordSetupRequiredException(
-    val serverText: String?,
-) : RuntimeException(serverText ?: "Для входа нужен пароль")
-
-/** The multi-step login (code → password) expired server-side; start over from the phone. */
-class AuthSessionExpiredException(
-    message: String,
-) : RuntimeException(message)
-
-/**
- * The profile is suspended or blocked (`error.profile.suspended`, `auth.blocked`,
- * `error.profile.blocked`): Max lets the owner restore it on the recovery site, not here.
- * [serverText] is the server's own wording, shown as a detail under our explanation.
- */
-class ProfileSuspendedException(
-    val serverText: String?,
-) : RuntimeException(serverText ?: "Профиль приостановлен")
-
-/** A user resolved by phone lookup. */
-data class FoundUser(
-    val userId: Long,
-    val name: String,
-)
-
-/** Result of a sync (chats + profile + contacts + a possibly-rolled token). */
-data class SyncResult(
-    val account: Account,
-    val chats: List<Chat>,
-    /** userId -> display name, for avatars and sender labels. */
-    val contacts: Map<Long, String>,
-    /** Full contact info for the Contacts page. */
-    val contactsList: List<UserInfo>,
-    /** Ids of users currently online (presence carries a `status` field). */
-    val online: Set<Long>,
-    /** The server rolls the login token on each sync; persist it if present. */
-    val refreshedToken: String?,
-    /** Last-seen info per user, for the chat header. */
-    val presence: Map<Long, Presence> = emptyMap(),
-    /** Privacy settings from the login reply's `config.user`; null if absent. */
-    val privacy: Privacy? = null,
-    /** The server's reaction picker (`config.server.reactions-menu`); empty if absent. */
-    val reactionsMenu: List<String> = emptyList(),
-    /** How many chats may be pinned, when the server's config says. */
-    val pinLimit: Int? = null,
-    /** Polls may be sent in 1:1 dialogs too (`config.server.polls-in-p2p-chats`). */
-    val pollsInDialogs: Boolean = false,
-)
-
-/** A message found by search, with its chat when the server sent one along. */
-data class MessageHit(
-    val message: Message,
-    val chat: Chat?,
-)
-
-/** A page of public search results; [marker] asks for the next one (null: no more). */
-data class SearchPage(
-    val results: List<SearchResult>,
-    val marker: Long? = null,
-)
-
-/**
- * Chat folders as the server sent them (FOLDERS_GET, a FOLDERS_* reply or the NOTIF_FOLDERS push):
- * [folders] may be only the changed ones; [order], when present, is the full order.
- */
-data class FoldersUpdate(
-    val folders: List<ChatFolder>,
-    val order: List<String>? = null,
-)
-
-/** These folders with [update]'s upserted, then put in (and cut down to) its order when it has one. */
-fun List<ChatFolder>.applying(update: FoldersUpdate): List<ChatFolder> {
-    val byId = associateBy { it.id } + update.folders.associateBy { it.id }
-    return update.order?.mapNotNull { byId[it] } ?: byId.values.toList()
-}
-
-/**
- * The server's full folder order after [update]: its order when it sends one (system folders it lists by id
- * alone included), else this one with any new folder at the end.
- */
-fun List<String>.applyingOrder(update: FoldersUpdate): List<String> =
-    update.order ?: (this + update.folders.map { it.id }.filterNot { it in this })
-
-/** This order with [a] and [b] trading places; every other id, system ones included, stays where it was. */
-fun List<String>.swapping(
-    a: String,
-    b: String,
-): List<String> =
-    (this + listOf(a, b).filterNot { it in this }).map {
-        when (it) {
-            a -> b
-            b -> a
-            else -> it
-        }
-    }
-
-/** A page of the black list: the users we could read, and how many entries the server sent ([received]). */
-data class BlockedPage(
-    val users: List<UserInfo>,
-    val received: Int,
-) {
-    companion object {
-        /** Entries per page, as the official client asks. */
-        const val SIZE = 40
-    }
-}
-
-/** One signed-in device from Settings → Устройства (SESSIONS_INFO). */
-data class SessionInfo(
-    /** Client / platform label, e.g. "MAX Android". */
-    val client: String,
-    /** Device and OS line. */
-    val info: String,
-    /** Where it signed in from (city, country, maybe the IP). */
-    val location: String,
-    /** Last activity, epoch ms (0 if unknown). */
-    val time: Long,
-    val current: Boolean,
-)
-
-/**
- * Protocol surface used by the UI/ViewModel. Implemented by [MaxClient] for real;
- * a fake implementation drives the ViewModel tests.
- */
-interface MaxApi {
-    val incoming: SharedFlow<Message>
-    val readMarks: SharedFlow<ReadMark>
-    val presence: SharedFlow<Presence>
-    val reactionUpdates: SharedFlow<ReactionUpdate>
-
-    /** Someone started/kept typing in a chat (NOTIF_TYPING). Defaults to silent for fakes. */
-    val typing: SharedFlow<TypingEvent> get() = MutableSharedFlow()
-
-    /**
-     * The profile-recovery web URL from the server's session-init (`recovery-url`), or null
-     * until we've connected. The official client opens this for a restricted account; the
-     * carrier verification happens on that page, not in this protocol.
-     */
-    val recoveryUrl: String? get() = null
-
-    /** Tells the server we are typing in [chatId] (MSG_TYPING, opcode 65); best-effort. */
-    suspend fun sendTyping(chatId: Long) = Unit
-
-    /** The devices signed in to this account; empty where the mode has none (demo). */
-    suspend fun getSessions(): List<SessionInfo> = emptyList()
-
-    /** Signs out every other device; returns the new login token the server issues for this one. */
-    suspend fun closeOtherSessions(): String? = null
-
-    // --- Login password (2FA) management, mirroring the official client's Settings →
-    // Безопасность → Пароль для входа. Every step is bound to a server-side "track"
-    // (AUTH_CREATE_TRACK) that the final AUTH_SET_2FA commits. Defaults throw so the
-    // demo/test fakes need not implement them.
-
-    /** Opens a 2FA change track; returns its id. */
-    suspend fun twoFaCreateTrack(): String = error("Недоступно в этом режиме")
-
-    /** Current password state (enabled, hint, recovery e-mail); [trackId] optional. */
-    suspend fun twoFaDetails(trackId: String?): TwoFaDetails = error("Недоступно в этом режиме")
-
-    /** Server-side password rules check; throws with the reason if it is not acceptable. */
-    suspend fun twoFaValidatePassword(
-        trackId: String,
-        password: String,
-    ): Unit = error("Недоступно в этом режиме")
-
-    suspend fun twoFaValidateHint(
-        trackId: String,
-        hint: String,
-    ): Unit = error("Недоступно в этом режиме")
-
-    /** Sends a verification code to [email]. */
-    suspend fun twoFaVerifyEmail(
-        trackId: String,
-        email: String,
-    ): Unit = error("Недоступно в этом режиме")
-
-    /** Confirms the e-mail with the [code] it received. */
-    suspend fun twoFaCheckEmail(
-        trackId: String,
-        code: String,
-    ): Unit = error("Недоступно в этом режиме")
-
-    /** Confirms the current password before changing/removing it; returns the track to use. */
-    suspend fun twoFaCheckPassword(
-        trackId: String,
-        password: String,
-    ): String = error("Недоступно в этом режиме")
-
-    /** Commits a new/updated password (+ optional hint / verified e-mail) on [trackId]. */
-    suspend fun twoFaSet(
-        trackId: String,
-        password: String,
-        hint: String?,
-        update: Boolean,
-        withEmail: Boolean,
-    ): Unit = error("Недоступно в этом режиме")
-
-    /** Turns the login password off on [trackId] (a password-confirmed track). */
-    suspend fun twoFaRemove(trackId: String): Unit = error("Недоступно в этом режиме")
-
-    // --- Forgotten login password, during sign-in (the official client's "Забыли пароль?").
-    // All on the password challenge's trackId: e-mail code → check it → new password (+hint)
-    // → AUTH_LOGIN_RESTORE_PASSWORD, whose reply signs the user in.
-
-    /** Sends a recovery code to the account's linked e-mail. */
-    suspend fun restoreSendEmailCode(trackId: String): EmailCodeInfo = error("Недоступно в этом режиме")
-
-    suspend fun restoreCheckEmailCode(
-        trackId: String,
-        code: String,
-    ): Unit = error("Недоступно в этом режиме")
-
-    /** Sets the new password (checked with [twoFaValidatePassword] first); returns the login token. */
-    suspend fun restorePassword(
-        trackId: String,
-        password: String,
-        hint: String?,
-    ): String = error("Недоступно в этом режиме")
-
-    /** A chat that was created or updated (NOTIF_CHAT) — upsert it into the list. */
-    val chatUpdates: SharedFlow<Chat>
-
-    /** Messages the other party deleted (NOTIF_MSG_DELETE) — drop them from the chat. */
-    val deletions: SharedFlow<MessageDeletion>
-
-    /** Inbound calls ringing (NOTIF_CALL_START) — show the incoming-call UI. */
-    val incomingCalls: SharedFlow<IncomingCall>
-    val drops: SharedFlow<Unit>
-    val isConnected: Boolean
-
-    suspend fun connect(
-        deviceId: String,
-        mtInstance: String,
-    )
-
-    fun disconnect()
-
-    /**
-     * STAGE 1 of placing a call: sends VIDEO_CHAT_START_ACTIVE for a 1:1 call with
-     * [peerId] and returns the [CallSetup] (SFU endpoints + ICE credentials) parsed
-     * from the reply. The caller then opens the media session (STAGE 2).
-     */
-    suspend fun startCall(
-        peerId: Long,
-        isVideo: Boolean,
-    ): CallSetup
-
-    /**
-     * STAGE 1 of accepting an inbound call: the callee also sends VIDEO_CHAT_START_ACTIVE
-     * for [conversationId] to obtain its own [CallSetup], then joins the SFU.
-     */
-    suspend fun acceptCall(
-        conversationId: String,
-        peerId: Long,
-        isVideo: Boolean,
-    ): CallSetup
-
-    /**
-     * Ends or declines the call [conversationId] on the Max socket. [reason] is one of
-     * the official client's hangup types — HUNGUP (ended after connecting), CANCELED
-     * (caller gave up before an answer), REJECTED (callee declined), MISSED — and is
-     * what the other side sees; [peerId] is the other participant.
-     */
-    suspend fun hangupCall(
-        conversationId: String,
-        reason: String,
-        peerId: Long?,
-    )
-
-    /** Saves privacy settings; returns what the server now holds. */
-    suspend fun updatePrivacy(privacy: Privacy): Privacy = privacy
-
-    /**
-     * Pins [messageId] in [chatId] (null unpins) and returns the chat as the server now
-     * has it, when it says. The default does nothing.
-     */
-    suspend fun pinMessage(
-        chatId: Long,
-        messageId: String?,
-        notify: Boolean = false,
-    ): Chat? = null
-
-    /**
-     * Messages of [chatId] carrying attaches of [types] (PHOTO, VIDEO, FILE, SHARE, AUDIO),
-     * up to [count] older than message [anchor], newest included when [withAnchor]. Backs
-     * the info pages' Медиа / Файлы / Ссылки / Голосовые tabs. The default has none.
-     */
-    suspend fun fetchChatMedia(
-        chatId: Long,
-        types: List<String>,
-        anchor: String,
-        count: Int,
-        withAnchor: Boolean,
-    ): List<Message> = emptyList()
-
-    /** Blocks [userId] (they can't write, call or add us to chats) or unblocks them. The default does nothing. */
-    suspend fun setBlocked(
-        userId: Long,
-        blocked: Boolean,
-    ) = Unit
-
-    /** Empties [chatId]'s history for us up to [lastEventTime] (the chat itself stays). The default does nothing. */
-    suspend fun clearHistory(
-        chatId: Long,
-        lastEventTime: Long,
-    ) = Unit
-
-    /**
-     * Marks [chatId] unread (the chat list's «Отметить непрочитанным»). [mark] is a time in
-     * ms; what the server wants there was never measured. The default does nothing.
-     */
-    suspend fun markUnread(
-        chatId: Long,
-        mark: Long,
-    ) = Unit
-
-    /** Presses a bot's CALLBACK [button]; the bot answers with a message or a toast of its own. The default does nothing. */
-    suspend fun pressBotButton(button: BotButton) = Unit
-
-    /** Who reacted to [messageId] in [chatId], as (userId, emoji) pairs; empty where the mode has none. */
-    suspend fun getReactionUsers(
-        chatId: Long,
-        messageId: String,
-    ): List<Pair<Long, String>> = emptyList()
-
-    /** Votes in [poll] of message [messageId] for [answerIds] (empty retracts); returns the poll as the server now counts it. */
-    suspend fun votePoll(
-        chatId: Long,
-        messageId: String,
-        poll: Poll,
-        answerIds: List<Int>,
-    ): Poll? = null
-
-    /** A page of the black list from offset [from]: who we blocked, and how many entries the server sent. */
-    suspend fun getBlockedPage(from: Int): BlockedPage = BlockedPage(emptyList(), 0)
-
-    /** The user's sticker sets and recent stickers; empty where the mode has none. */
-    suspend fun getStickerShelf(): StickerShelf = StickerShelf(emptyList(), emptyList())
-
-    /** Stickers by id (their still images). */
-    suspend fun getStickers(ids: List<Long>): List<Sticker> = emptyList()
-
-    /** Folder changes pushed by the server (NOTIF_FOLDERS). Defaults to silent for fakes. */
-    val folderUpdates: SharedFlow<FoldersUpdate> get() = MutableSharedFlow()
-
-    /** The account's chat folders in their order; null where the mode has none. */
-    suspend fun getFolders(): FoldersUpdate? = null
-
-    /** Creates [folder] (under an id the server hasn't seen) or replaces it: the whole folder is sent. */
-    suspend fun saveFolder(folder: ChatFolder) = Unit
-
-    /** Puts the folders in [order]: every id the server listed (system ones too), «Все» first. */
-    suspend fun reorderFolders(order: List<String>) = Unit
-
-    /** Deletes folder [id]; its chats stay. */
-    suspend fun deleteFolder(id: String) = Unit
-
-    /** Mutes or unmutes notifications for [chatId] (server `dontDisturbUntil`). */
-    suspend fun setChatMuted(
-        chatId: Long,
-        muted: Boolean,
-    )
-
-    suspend fun startAuth(phone: String): Int
-
-    suspend fun checkCode(code: String): CodeResult
-
-    suspend fun register(
-        firstName: String,
-        lastName: String? = null,
-    ): String
-
-    suspend fun checkPassword(
-        password: String,
-        trackId: String,
-    ): String
-
-    suspend fun sync(token: String): SyncResult
-
-    suspend fun fetchHistory(
-        chatId: Long,
-        fromTime: Long,
-        count: Int = 50,
-    ): List<Message>
-
-    /** Sends [text] (formatted by [spans]) with [attaches] to [chatId], as a reply to [replyToId] when set. */
-    suspend fun sendMessage(
-        chatId: Long,
-        text: String,
-        cid: Long,
-        replyToId: String? = null,
-        attaches: List<OutAttach> = emptyList(),
-        spans: List<TextSpan> = emptyList(),
-    ): Message?
-
-    /**
-     * Uploads a photo and returns the attach descriptor. [profile] = an avatar upload.
-     * [onProgress] is called with 0..1 as the body goes out, for a determinate
-     * progress ring on the staged thumbnail.
-     */
-    suspend fun uploadPhoto(
-        content: MediaContent,
-        fileName: String,
-        mime: String,
-        profile: Boolean = false,
-        onProgress: ((Float) -> Unit)? = null,
-    ): OutAttach.Photo
-
-    /** Forwards message [messageId] (from chat [fromChatId]) into chat [toChatId]. */
-    suspend fun forwardMessage(
-        toChatId: Long,
-        messageId: String,
-        fromChatId: Long,
-        cid: Long,
-    ): Message?
-
-    /** Edits our own message [messageId] in [chatId], replacing its text and formatting [spans] (null leaves `elements` out). */
-    suspend fun editMessage(
-        chatId: Long,
-        messageId: String,
-        text: String,
-        spans: List<TextSpan>? = emptyList(),
-    )
-
-    /** Deletes [messageIds] in [chatId]. [forAll] = delete for everyone (only our own). */
-    suspend fun deleteMessages(
-        chatId: Long,
-        messageIds: List<String>,
-        forAll: Boolean,
-    )
-
-    /** Updates the signed-in user's profile (name, bio, and optionally a new avatar). */
-    suspend fun updateProfile(
-        firstName: String,
-        lastName: String?,
-        description: String?,
-        photoToken: String?,
-    )
-
-    /** Resolves the playable URL of a voice message, or null if the server has none. */
-    suspend fun getAudioUrl(
-        chatId: Long,
-        messageId: Long,
-        audioId: Long,
-        token: String? = null,
-    ): String?
-
-    /** Uploads a video (waits for server processing) and returns its attach descriptor. */
-    suspend fun uploadVideo(
-        content: MediaContent,
-        fileName: String,
-        mime: String,
-        onProgress: ((Float) -> Unit)? = null,
-    ): OutAttach.Video
-
-    /**
-     * Uploads a voice recording and returns its attach. Uses the same upload slot as
-     * video, asked for with the AUDIO media type.
-     */
-    suspend fun uploadVoice(
-        content: MediaContent,
-        durationSeconds: Int,
-        onProgress: ((Float) -> Unit)? = null,
-    ): OutAttach.Voice
-
-    /**
-     * Uploads a round video message. Same upload slot as video, asked for with the
-     * VIDEO_MESSAGE media type.
-     */
-    suspend fun uploadVideoNote(
-        content: MediaContent,
-        durationSeconds: Int,
-        onProgress: ((Float) -> Unit)? = null,
-    ): OutAttach.VideoNote
-
-    /** Uploads an arbitrary file (waits for server processing) and returns its attach. */
-    suspend fun uploadFile(
-        content: MediaContent,
-        fileName: String,
-        mime: String,
-        onProgress: ((Float) -> Unit)? = null,
-    ): OutAttach.File
-
-    suspend fun markRead(
-        chatId: Long,
-        messageId: String,
-        mark: Long,
-    )
-
-    /**
-     * Sends the `HOST_REACHABILITY` analytics event the official client emits when it
-     * comes to the foreground. The official app probes a set of hosts (DNS + TCP),
-     * the cellular operator, the connection type, the public IP and the VPN state and
-     * reports all of it. Avenarius answers the command — so the server sees the same
-     * signal real clients send and is less likely to flag us — but, being a privacy
-     * client, it does NOT actually probe anything and NEVER includes the public IP or
-     * VPN state (both are optional in the official payload). Fire-and-forget.
-     */
-    suspend fun reportHostReachability()
-
-    /** Sets [emoji] as our reaction on a message, or removes our reaction when [emoji] is null. */
-    suspend fun setReaction(
-        chatId: Long,
-        messageId: String,
-        emoji: String?,
-    )
-
-    /**
-     * Deletes a chat. [forAll] = true also removes the messages for the other
-     * party (delete for everyone); [lastEventTime] is the chat's last event time.
-     */
-    suspend fun deleteChat(
-        chatId: Long,
-        lastEventTime: Long,
-        forAll: Boolean,
-    )
-
-    /** Leaves/exits a group chat. */
-    suspend fun leaveGroup(chatId: Long)
-
-    /**
-     * Changes [chatId]'s name, description, photo and/or option flags (only what is non-null is
-     * sent); returns the chat as the server now has it, when it says. The default does nothing.
-     */
-    suspend fun editChat(
-        chatId: Long,
-        title: String? = null,
-        description: String? = null,
-        photoToken: String? = null,
-        options: Map<String, Boolean> = emptyMap(),
-    ): Chat? = null
-
-    /** Our own name for contact [userId]; returns the contact as the server now has it, when it says. */
-    suspend fun renameContact(
-        userId: Long,
-        firstName: String,
-        lastName: String?,
-    ): UserInfo? = null
-
-    /** Takes [userId] off our contacts (the dialog stays). */
-    suspend fun removeContact(userId: Long) = Unit
-
-    /** Replaces [chatId]'s private invite link with a new one (the old stops working); returns the chat. */
-    suspend fun revokeChatLink(chatId: Long): Chat? = null
-
-    /** Creates a channel named [title] (optionally with a [photoToken]); returns its id when the server says. */
-    suspend fun createChannel(
-        title: String,
-        photoToken: String?,
-    ): Long? = null
-
-    /**
-     * Joins the chat or channel behind an invite [link] and returns it, or null if
-     * the server accepted the request without describing the chat.
-     */
-    suspend fun joinByLink(link: String): Chat?
-
-    /** Approves a web/desktop login by the token scanned from its QR code. */
-    suspend fun approveQrLogin(qrLink: String)
-
-    /** Returns the members of a group/channel chat (with names + avatars). */
-    suspend fun getChatMembers(chatId: Long): List<UserInfo>
-
-    /**
-     * Fresh per-user read marks for [chatId]: userId → last read time (ms), us
-     * excluded. Backs the "who read this message" list. Defaults to empty so the
-     * demo/test fakes need not implement it.
-     */
-    suspend fun getReadMarks(chatId: Long): Map<Long, Long> = emptyMap()
-
-    /** Adds [userIds] to a group/channel chat as regular members. */
-    suspend fun addMembers(
-        chatId: Long,
-        userIds: List<Long>,
-    )
-
-    /** Removes [userId] from a group/channel chat. */
-    suspend fun removeMember(
-        chatId: Long,
-        userId: Long,
-    )
-
-    /** Grants or revokes admin rights for [userId] in a group/channel chat. */
-    suspend fun setAdmin(
-        chatId: Long,
-        userId: Long,
-        admin: Boolean,
-    )
-
-    /**
-     * Creates a new group with [title] and [memberIds] (optionally a [photoToken]
-     * from [uploadPhoto]). Returns the new chat's id if the server provided it.
-     */
-    suspend fun createGroup(
-        title: String,
-        memberIds: List<Long>,
-        photoToken: String?,
-    ): Long?
-
-    suspend fun findByPhone(phone: String): FoundUser
-
-    suspend fun addContact(
-        userId: Long,
-        firstName: String,
-    )
-
-    fun dialogChatId(
-        myId: Long,
-        otherId: Long,
-    ): Long
-
-    suspend fun fetchUser(userId: Long): UserInfo?
-
-    /** Several users in one go (CONTACT_INFO takes a list); the default asks one by one. */
-    suspend fun fetchUsers(ids: List<Long>): List<UserInfo> = ids.mapNotNull { fetchUser(it) }
-
-    /** Public chats/channels named like [query]; [marker] (from the previous page) for the next page. */
-    suspend fun searchChats(
-        query: String,
-        marker: Long? = null,
-    ): SearchPage
-
-    /** Messages matching [query] in [chatId] (MSG_SEARCH), or across all chats when it is null (CHAT_SEARCH). */
-    suspend fun searchMessages(
-        chatId: Long?,
-        query: String,
-    ): List<MessageHit> = emptyList()
-
-    suspend fun fetchContactName(userId: Long): String?
-
-    suspend fun getVideoUrl(
-        chatId: Long,
-        messageId: Long,
-        videoId: Long,
-    ): String?
-
-    /** Resolves a temporary download URL for a file attachment (FILE_DOWNLOAD). */
-    suspend fun getFileUrl(
-        chatId: Long,
-        messageId: Long,
-        fileId: Long,
-    ): String?
-}
-
-/**
- * Parses a chat `participants` object into per-user read marks (userId → ms), leaving
- * out [myId] — our own mark says nothing about who read our messages. Entries with a
- * non-numeric key or value are skipped rather than failing the whole chat.
- */
-internal fun JsonObject.toReadMarks(myId: Long): Map<Long, Long> =
-    entries
-        .mapNotNull { (key, value) ->
-            val userId = key.toLongOrNull()?.takeIf { it != myId } ?: return@mapNotNull null
-            val mark = value.jsonPrimitive.longOrNullSafe() ?: return@mapNotNull null
-            userId to mark
-        }.toMap()
-
-/**
- * A file name fit for the upload's `Content-Disposition`.
- *
- * The value goes into the header unquoted, exactly as the official client sends it:
- * the server stores whatever follows `filename=`, so quoting it once made every
- * uploaded document arrive called `"doc.pdf"` — quotes and all — which in turn hid
- * its extension from the phone when opening it. Quotes and line breaks are stripped
- * (the latter would also let a name inject headers).
- */
-internal fun headerFileName(fileName: String): String =
-    fileName
-        // Cut at a line break rather than deleting it: that both stops a name from
-        // injecting a header and leaves something sensible behind.
-        .substringBefore('\r')
-        .substringBefore('\n')
-        .replace("\"", "")
-        .trim()
-        .ifBlank { "file" }
-
-/**
- * Cleans a file name received from the server. Older uploads (ours included) were
- * labelled with a quoted `filename=`, and those quotes became part of the stored
- * name — so they are trimmed off here rather than reaching the UI, the saved file's
- * name, or the extension that decides which app opens it.
- */
-internal fun String.cleanFileName(): String = trim().removeSurrounding("\"").trim()
-
-/**
- * Picks a playable link out of an AUDIO_PLAY reply.
- *
- * The reply carries three of them — opus, m4a and mp3 (the official client's own
- * response class names exactly those three) — but their key names aren't recoverable,
- * since that parser is compiled away. So a link is identified by what it looks like
- * rather than what it is called. m4a is preferred: it is the format Android's
- * MediaPlayer handles most reliably, with mp3 next and opus last.
- */
-internal fun JsonObject.audioLink(): String? {
-    val links = mutableListOf<String>()
-
-    fun collect(obj: JsonObject) {
-        obj.values.forEach { value ->
-            when (value) {
-                is JsonPrimitive -> value.contentOrNullSafe()?.let { if (it.startsWith("http")) links += it }
-                is JsonObject -> collect(value)
-                else -> Unit
-            }
-        }
-    }
-    collect(this)
-    return links.firstOrNull { it.contains(".m4a") }
-        ?: links.firstOrNull { it.contains(".mp3") }
-        ?: links.firstOrNull()
-}
-
-/**
- * The `duration` of an audio attach, in seconds.
- *
- * The wire value is milliseconds. An earlier version guessed the unit from the
- * magnitude, which misread every clip under 3.6 seconds — a two-second message came
- * out as 33:20.
- */
-private fun audioDurationSeconds(raw: Long?): Int = ((raw ?: 0L) / 1000).toInt()
-
-/**
- * The server's amplitude sketch, normalised to 0..1.
- *
- * It arrives as a list of numbers whose scale isn't fixed, so it is scaled by its
- * own peak — the shape is what the bubble draws, not the absolute values.
- */
-private fun parseWaveform(raw: JsonElement?): List<Float> {
-    val values =
-        (raw as? JsonArray)
-            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNullSafe()?.toFloatOrNull() }
-            ?.takeIf { it.isNotEmpty() } ?: return emptyList()
-    val peak = values.max()
-    if (peak <= 0f) return emptyList()
-    return values.map { (it / peak).coerceIn(0f, 1f) }
-}
-
-/** [mime] as a content type, falling back to octet-stream if it doesn't parse. */
-private fun contentTypeOf(mime: String): ContentType =
-    runCatching { ContentType.parse(mime) }.getOrDefault(ContentType.Application.OctetStream)
-
-/**
- * A minimal client for the "Max" messenger MOBILE protocol.
- *
- * Unlike the web client (JSON over WebSocket, QR login only), the mobile protocol
- * runs over a raw TLS connection with binary-framed, MessagePack-encoded payloads
- * (see [MobileTransport]) and — crucially — supports phone + SMS login, exactly
- * like the official Android app.
- *
- * Everything here is platform-independent (commonMain) and shared by the Android
- * and desktop clients; only [TlsSocket] differs per platform.
- */
-
-class MaxClient : MaxApi {
+class MaxClient(
+    private val transport: PacketTransport = MobileTransport(),
+    httpFactory: () -> HttpClient = ::defaultMaxHttpClient,
+    private val attachReadyTimeoutMs: Long = 60_000L,
+    private val maxBufferedUploadBytes: Int = MAX_BUFFERED_UPLOAD_BYTES,
+) : MaxApi {
     companion object {
         // Mirrors the official Android client / rumax. appVersion + buildNumber are
         // taken from the current MAX.apk and gated by the server ("Приложение устарело"
@@ -970,7 +101,7 @@ class MaxClient : MaxApi {
         private const val UPLOAD_TYPE_AUDIO = 2
 
         // The attach's `videoType` marking a round video message.
-        private const val VIDEO_TYPE_VIDEO_NOTE = 1
+        internal const val VIDEO_TYPE_VIDEO_NOTE = 1
 
         private const val MAX_BUFFERED_UPLOAD_BYTES = 64 * 1024 * 1024
 
@@ -1073,7 +204,6 @@ class MaxClient : MaxApi {
         private const val OP_VIDEO_CHAT_HANGUP = 167 // end/decline a call on the Max socket
     }
 
-    private val transport = MobileTransport()
     private val scope = CoroutineScope(SupervisorJob() + CoroutineExceptionHandler { _, _ -> })
 
     // Each chat's `config.chats.<id>` as last known (the sync reply, then our own writes); see writeChatSettings.
@@ -1082,15 +212,7 @@ class MaxClient : MaxApi {
 
     // Plain HTTP client for media upload/download (separate from the raw-socket
     // protocol transport). Uses the platform Ktor engine (OkHttp on Android).
-    private val http by lazy {
-        HttpClient {
-            install(HttpTimeout) {
-                connectTimeoutMillis = 30_000
-                socketTimeoutMillis = 60_000
-                requestTimeoutMillis = 60_000
-            }
-        }
-    }
+    private val http by lazy(httpFactory)
 
     /** Temporary token from START_AUTH / a 2FA challenge, needed for the next step. */
     private var authToken: String? = null
@@ -1154,7 +276,7 @@ class MaxClient : MaxApi {
     override val recoveryUrl: String? get() = recoveryUrlValue
 
     /** Our own user id, remembered from the last sync (for NOTIF_CHAT dialog titles). */
-    private var myId: Long = 0L
+    internal var myId: Long = 0L
 
     // ---------------------------------------------------------------------
     // Connection
@@ -1503,9 +625,34 @@ class MaxClient : MaxApi {
         }
     }
 
+    private suspend fun requestChecked(
+        op: Int,
+        payload: JsonObject,
+        failureMessage: String,
+        timeoutMs: Long? = null,
+    ): JsonObject {
+        val res = if (timeoutMs != null) transport.request(op, payload, timeoutMs) else transport.request(op, payload)
+        res.requireNoServerError(failureMessage)
+        return res
+    }
+
+    private suspend fun updateContact(
+        userId: Long,
+        action: String,
+        failureMessage: String,
+        extra: (JsonObjectBuilder.() -> Unit)? = null,
+    ): JsonObject {
+        val payload =
+            buildJsonObject {
+                put("contactId", userId)
+                put("action", action)
+                extra?.invoke(this)
+            }
+        return requestChecked(OP_CONTACT_UPDATE, payload, failureMessage)
+    }
+
     override suspend fun getSessions(): List<SessionInfo> {
-        val payload = transport.request(OP_SESSIONS_INFO, buildJsonObject { })
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось получить список устройств")) }
+        val payload = requestChecked(OP_SESSIONS_INFO, buildJsonObject { }, "Не удалось получить список устройств")
         return (payload["sessions"] as? JsonArray).orEmptyList().mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
             SessionInfo(
@@ -1527,10 +674,10 @@ class MaxClient : MaxApi {
                 transport.request(OP_SESSIONS_CLOSE, buildJsonObject { })
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Throwable) {
+            } catch (_: Throwable) {
                 return null
             }
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось завершить сеансы")) }
+        payload.requireNoServerError("Не удалось завершить сеансы")
         return (payload["token"] as? JsonPrimitive)?.contentOrNullSafe()?.ifBlank { null }
     }
 
@@ -1542,7 +689,7 @@ class MaxClient : MaxApi {
     override suspend fun updatePrivacy(privacy: Privacy): Privacy {
         // CONFIG (op 22) with settings.user; the reply carries the full updated `user` map.
         val payload =
-            transport.request(
+            requestChecked(
                 OP_CHAT_SETTINGS,
                 buildJsonObject {
                     putJsonObject("settings") {
@@ -1555,8 +702,8 @@ class MaxClient : MaxApi {
                         }
                     }
                 },
+                "Не удалось сохранить настройки",
             )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось сохранить настройки")) }
         return (payload["user"] as? JsonObject)?.toPrivacy() ?: privacy
     }
 
@@ -1572,7 +719,7 @@ class MaxClient : MaxApi {
         // parser (kf2) reads {messages: [message…], total, pos, forward, backward}.
         val mid = anchor.toLongOrNull() ?: return emptyList()
         val payload =
-            transport.request(
+            requestChecked(
                 OP_CHAT_MEDIA,
                 buildJsonObject {
                     put("chatId", chatId)
@@ -1582,8 +729,8 @@ class MaxClient : MaxApi {
                     put("forward", if (withAnchor) 1 else 0)
                     put("backward", count)
                 },
+                "Не удалось загрузить вложения",
             )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось загрузить вложения")) }
         return (payload["messages"] as? JsonArray)
             .orEmptyList()
             .mapNotNull { el -> (el as? JsonObject)?.let { parseMessage(it, chatId) } }
@@ -1597,16 +744,16 @@ class MaxClient : MaxApi {
         // CHAT_UPDATE (op 55): {chatId, pinMessageId, notifyPin}; 0 unpins, and the official
         // client sends notifyPin only when true. Answers {chat} with its pinnedMessage.
         val payload =
-            transport.request(
+            requestChecked(
                 OP_CHAT_UPDATE,
                 buildJsonObject {
                     put("chatId", chatId)
                     put("pinMessageId", messageId?.toLongOrNull() ?: 0L)
                     if (messageId != null && notify) put("notifyPin", true)
                 },
+                if (messageId != null) "Не удалось закрепить" else "Не удалось открепить",
             )
-        payload.errorCode()?.let { error(payload.serverMessage(if (messageId != null) "Не удалось закрепить" else "Не удалось открепить")) }
-        return (payload["chat"] as? JsonObject)?.let { parseChat(it, emptyMap()) }
+        return payload.extractChatObject()?.let { parseChat(it, emptyMap()) }
     }
 
     override suspend fun setChatMuted(
@@ -1899,61 +1046,66 @@ class MaxClient : MaxApi {
         }
     }
 
-    override suspend fun twoFaValidatePassword(
+    private suspend fun requestTwoFaTrackAction(
+        opcode: Int,
         trackId: String,
-        password: String,
+        fieldName: String,
+        fieldValue: String,
+        failureMessage: String,
     ) {
         transport
             .request(
-                OP_AUTH_VALIDATE_PASSWORD,
+                opcode,
                 buildJsonObject {
                     put("trackId", trackId)
-                    put("password", password)
+                    put(fieldName, fieldValue)
                 },
-            ).orAuthFailure("Пароль не подходит")
+            ).orAuthFailure(failureMessage)
     }
+
+    override suspend fun twoFaValidatePassword(
+        trackId: String,
+        password: String,
+    ) = requestTwoFaTrackAction(
+        opcode = OP_AUTH_VALIDATE_PASSWORD,
+        trackId = trackId,
+        fieldName = "password",
+        fieldValue = password,
+        failureMessage = "Пароль не подходит",
+    )
 
     override suspend fun twoFaValidateHint(
         trackId: String,
         hint: String,
-    ) {
-        transport
-            .request(
-                OP_AUTH_VALIDATE_HINT,
-                buildJsonObject {
-                    put("trackId", trackId)
-                    put("hint", hint)
-                },
-            ).orAuthFailure("Подсказка не подходит")
-    }
+    ) = requestTwoFaTrackAction(
+        opcode = OP_AUTH_VALIDATE_HINT,
+        trackId = trackId,
+        fieldName = "hint",
+        fieldValue = hint,
+        failureMessage = "Подсказка не подходит",
+    )
 
     override suspend fun twoFaVerifyEmail(
         trackId: String,
         email: String,
-    ) {
-        transport
-            .request(
-                OP_AUTH_VERIFY_EMAIL,
-                buildJsonObject {
-                    put("trackId", trackId)
-                    put("email", email)
-                },
-            ).orAuthFailure("Не удалось отправить код на почту")
-    }
+    ) = requestTwoFaTrackAction(
+        opcode = OP_AUTH_VERIFY_EMAIL,
+        trackId = trackId,
+        fieldName = "email",
+        fieldValue = email,
+        failureMessage = "Не удалось отправить код на почту",
+    )
 
     override suspend fun twoFaCheckEmail(
         trackId: String,
         code: String,
-    ) {
-        transport
-            .request(
-                OP_AUTH_CHECK_EMAIL,
-                buildJsonObject {
-                    put("trackId", trackId)
-                    put("verifyCode", code)
-                },
-            ).orAuthFailure("Неверный код из письма")
-    }
+    ) = requestTwoFaTrackAction(
+        opcode = OP_AUTH_CHECK_EMAIL,
+        trackId = trackId,
+        fieldName = "verifyCode",
+        fieldValue = code,
+        failureMessage = "Неверный код из письма",
+    )
 
     override suspend fun twoFaCheckPassword(
         trackId: String,
@@ -2129,16 +1281,15 @@ class MaxClient : MaxApi {
         // CHAT_MARK (op 50) {type: SET_AS_UNREAD, chatId, mark}, no messageId: the frame the web
         // client was captured sending (vkmax). `mark` there was a recent ms time; ours is the
         // chat's last message time (unverified guess: the server may want its read mark).
-        val payload =
-            transport.request(
-                OP_MARK_READ,
-                buildJsonObject {
-                    put("type", "SET_AS_UNREAD")
-                    put("chatId", chatId)
-                    put("mark", mark)
-                },
-            )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось отметить непрочитанным")) }
+        requestChecked(
+            OP_MARK_READ,
+            buildJsonObject {
+                put("type", "SET_AS_UNREAD")
+                put("chatId", chatId)
+                put("mark", mark)
+            },
+            "Не удалось отметить непрочитанным",
+        )
     }
 
     override suspend fun clearHistory(
@@ -2147,16 +1298,15 @@ class MaxClient : MaxApi {
     ) {
         // CHAT_CLEAR (op 54) {chatId, lastEventTime, forAll}; answers {}. Only for us: what
         // forAll does to the others was never measured, so it is not offered.
-        val payload =
-            transport.request(
-                OP_CHAT_CLEAR,
-                buildJsonObject {
-                    put("chatId", chatId)
-                    put("lastEventTime", lastEventTime)
-                    put("forAll", false)
-                },
-            )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось стереть переписку")) }
+        requestChecked(
+            OP_CHAT_CLEAR,
+            buildJsonObject {
+                put("chatId", chatId)
+                put("lastEventTime", lastEventTime)
+                put("forAll", false)
+            },
+            "Не удалось стереть переписку",
+        )
     }
 
     override suspend fun setBlocked(
@@ -2164,40 +1314,36 @@ class MaxClient : MaxApi {
         blocked: Boolean,
     ) {
         // CONTACT_UPDATE (op 34) {contactId, action: BLOCK | UNBLOCK}; answers {}. Works for non-contacts too.
-        val payload =
-            transport.request(
-                OP_CONTACT_UPDATE,
-                buildJsonObject {
-                    put("contactId", userId)
-                    put("action", if (blocked) "BLOCK" else "UNBLOCK")
-                },
-            )
-        payload.errorCode()?.let { error(payload.serverMessage(if (blocked) "Не удалось заблокировать" else "Не удалось разблокировать")) }
+        updateContact(
+            userId,
+            if (blocked) "BLOCK" else "UNBLOCK",
+            if (blocked) "Не удалось заблокировать" else "Не удалось разблокировать",
+        )
     }
 
     override suspend fun getStickerShelf(): StickerShelf {
         // ASSETS_UPDATE (op 27) {type: STICKER, sync: 0} -> {sync, sections: [{id, type, title, stickerSets, stickers}], …},
         // then the sets themselves by id (op 28): two requests, once a session.
         val payload =
-            transport.request(
+            requestChecked(
                 OP_ASSETS_UPDATE,
                 buildJsonObject {
                     put("type", "STICKER")
                     put("sync", 0)
                 },
+                "Не удалось загрузить стикеры",
             )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось загрузить стикеры")) }
         val (setIds, recent) = parseStickerSections(payload)
         if (setIds.isEmpty()) return StickerShelf(emptyList(), recent)
         val sets =
-            transport.request(
+            requestChecked(
                 OP_ASSETS_GET_BY_IDS,
                 buildJsonObject {
                     put("type", "STICKER_SET")
                     putJsonArray("ids") { setIds.forEach { add(it) } }
                 },
+                "Не удалось загрузить стикеры",
             )
-        sets.errorCode()?.let { error(sets.serverMessage("Не удалось загрузить стикеры")) }
         val byId = parseStickerSets(sets).associateBy { it.id }
         return StickerShelf(setIds.mapNotNull { byId[it] }, recent)
     }
@@ -2206,21 +1352,20 @@ class MaxClient : MaxApi {
         // ASSETS_GET_BY_IDS (op 28) {type: STICKER, ids} -> {stickers: [{id, url, lottieUrl, width, height, …}]}.
         ids.chunked(STICKERS_PER_REQUEST).flatMap { chunk ->
             val payload =
-                transport.request(
+                requestChecked(
                     OP_ASSETS_GET_BY_IDS,
                     buildJsonObject {
                         put("type", "STICKER")
                         putJsonArray("ids") { chunk.forEach { add(it) } }
                     },
+                    "Не удалось загрузить стикеры",
                 )
-            payload.errorCode()?.let { error(payload.serverMessage("Не удалось загрузить стикеры")) }
             parseStickers(payload)
         }
 
     override suspend fun getFolders(): FoldersUpdate {
         // FOLDERS_GET (op 272) {folderSync: 0} = everything -> {foldersOrder, folders, folderSync, allFilterExcludeFolders}.
-        val payload = transport.request(OP_FOLDERS_GET, buildJsonObject { put("folderSync", 0) })
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось загрузить папки")) }
+        val payload = requestChecked(OP_FOLDERS_GET, buildJsonObject { put("folderSync", 0) }, "Не удалось загрузить папки")
         return parseFolders(payload)
     }
 
@@ -2240,34 +1385,40 @@ class MaxClient : MaxApi {
                 },
             )
         if (payload.errorCode() == "folder.validation.title.too-long") error("Слишком длинное название папки")
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось сохранить папку")) }
+        payload.requireNoServerError("Не удалось сохранить папку")
     }
 
     override suspend fun reorderFolders(order: List<String>) {
         // FOLDERS_REORDER (op 275) {foldersOrder}: every id; `all.chat.folder` must stay first.
-        val payload = transport.request(OP_FOLDERS_REORDER, buildJsonObject { putJsonArray("foldersOrder") { order.forEach { add(it) } } })
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось изменить порядок папок")) }
+        requestChecked(
+            OP_FOLDERS_REORDER,
+            buildJsonObject { putJsonArray("foldersOrder") { order.forEach { add(it) } } },
+            "Не удалось изменить порядок папок",
+        )
     }
 
     override suspend fun deleteFolder(id: String) {
         // FOLDERS_DELETE (op 276) {folderIds}: the folder goes, its chats stay.
-        val payload = transport.request(OP_FOLDERS_DELETE, buildJsonObject { putJsonArray("folderIds") { add(id) } })
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось удалить папку")) }
+        requestChecked(
+            OP_FOLDERS_DELETE,
+            buildJsonObject { putJsonArray("folderIds") { add(id) } },
+            "Не удалось удалить папку",
+        )
     }
 
     override suspend fun getBlockedPage(from: Int): BlockedPage {
         // CONTACT_LIST (op 36) {status: "BLOCKED", from (only when > 0), count: 40} -> {contacts}.
         // `status` is required: without it the server drops the connection.
         val payload =
-            transport.request(
+            requestChecked(
                 OP_CONTACT_LIST,
                 buildJsonObject {
                     put("status", "BLOCKED")
                     if (from > 0) put("from", from)
                     put("count", BlockedPage.SIZE)
                 },
+                "Не удалось загрузить чёрный список",
             )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось загрузить чёрный список")) }
         val raw = (payload["contacts"] as? JsonArray).orEmptyList()
         return BlockedPage(raw.mapNotNull { (it as? JsonObject)?.let(::parseUser)?.copy(blocked = true) }, raw.size)
     }
@@ -2280,45 +1431,52 @@ class MaxClient : MaxApi {
         // CONTACT_UPDATE (op 34) {contactId, action: UPDATE, firstName, lastName}. `lastName` always goes,
         // null when empty: without it the server answers with the old name and changes nothing (max-cli).
         val payload =
-            transport.request(
-                OP_CONTACT_UPDATE,
-                buildJsonObject {
-                    put("contactId", userId)
-                    put("action", "UPDATE")
-                    put("firstName", firstName)
-                    put("lastName", lastName)
-                },
-            )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось изменить контакт")) }
+            updateContact(userId, "UPDATE", "Не удалось изменить контакт") {
+                put("firstName", firstName.trim())
+                put("lastName", lastName?.trim()?.ifEmpty { null })
+            }
         return (payload["contact"] as? JsonObject)?.let(::parseUser)
     }
 
     override suspend fun removeContact(userId: Long) {
         // CONTACT_UPDATE (op 34) {contactId, action: REMOVE}.
-        val payload =
-            transport.request(
-                OP_CONTACT_UPDATE,
-                buildJsonObject {
-                    put("contactId", userId)
-                    put("action", "REMOVE")
-                },
-            )
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось удалить контакт")) }
+        updateContact(userId, "REMOVE", "Не удалось удалить контакт")
     }
 
-    /** Adds [userId] to the contact list under [firstName]. */
+    /** Adds [userId] to the contact list without overriding their profile name. */
     override suspend fun addContact(
         userId: Long,
         firstName: String,
     ) {
-        transport.request(
-            OP_CONTACT_UPDATE,
-            buildJsonObject {
-                put("contactId", userId)
-                put("firstName", firstName)
-                put("action", "ADD")
-            },
-        )
+        // CONTACT_UPDATE (op 34) {contactId, action: ADD} takes only contactId + action (max-cli).
+        updateContact(userId, "ADD", "Не удалось добавить контакт")
+    }
+
+    override suspend fun addContact(
+        userId: Long,
+        firstName: String,
+        lastName: String?,
+    ): UserInfo? {
+        // Step 1: CONTACT_UPDATE {contactId, action: ADD} transitions status from REMOVED to ACTIVE.
+        // Step 2: when a name is given, CONTACT_UPDATE {contactId, action: UPDATE, firstName, lastName}
+        // (with lastName always present, null when empty) records the CUSTOM name entry on the server.
+        val addPayload =
+            transport.request(
+                OP_CONTACT_UPDATE,
+                buildJsonObject {
+                    put("contactId", userId)
+                    put("action", "ADD")
+                },
+            )
+        addPayload.errorCode()?.let { error(addPayload.serverMessage("Не удалось добавить контакт")) }
+        val renamed =
+            if (firstName.isNotBlank()) {
+                renameContact(userId, firstName, lastName)
+            } else {
+                null
+            }
+        val parsed = renamed ?: (addPayload["contact"] as? JsonObject)?.let(::parseUser)
+        return parsed?.copy(notContact = false)
     }
 
     /** The 1:1 dialog chat id between two users is the XOR of their ids. */
@@ -2341,7 +1499,7 @@ class MaxClient : MaxApi {
     }
 
     /** CONTACT_PRESENCE (op 35): presence of [ids]; a failed chunk is just left out. */
-    private suspend fun fetchPresence(ids: List<Long>): Map<Long, Presence> {
+    override suspend fun fetchPresence(ids: List<Long>): Map<Long, Presence> {
         val out = HashMap<Long, Presence>()
         ids.chunked(100).forEach { chunk ->
             val payload =
@@ -2492,11 +1650,28 @@ class MaxClient : MaxApi {
         val myId = freq.maxByOrNull { it.value }?.key ?: 0L
         this.myId = myId // parseChat resolves dialog partners against this
 
-        // Names for the id->name map (dialog titles) and the Contacts page: fetch the
-        // dialog partners (and ourselves, for the account card) by id.
-        val fetched = fetchContactsByIds((dialogParticipantIds.flatten() + myId).distinct().filter { it != 0L })
-        val names = fetched.associate { it.id to it.name }.toMutableMap()
-        val me = fetched.firstOrNull { it.id == myId }
+        // Names for the id->name map (dialog titles) and the Contacts page, plus initial
+        // online presence for dialog partners — multiplexed concurrently over the transport
+        // so sync saves a full network round-trip on startup and reconnect.
+        val participantIds = (dialogParticipantIds.flatten() + myId).distinct().filter { it != 0L }
+        val partnerIds = participantIds.filter { it != myId }
+        val (fetched, fetchedPresence) =
+            coroutineScope {
+                val contactsDeferred = async { fetchContactsByIds(participantIds) }
+                val presenceDeferred = async { fetchPresence(partnerIds) }
+                contactsDeferred.await() to presenceDeferred.await()
+            }
+        val inlineContacts =
+            (payload["contacts"] as? JsonArray)
+                .orEmptyList()
+                .mapNotNull { (it as? JsonObject)?.let(::parseUser) }
+        val byId = LinkedHashMap<Long, UserInfo>()
+        inlineContacts.forEach { byId[it.id] = it }
+        fetched.forEach { byId[it.id] = it }
+        val allUsers = byId.values
+
+        val names = allUsers.associate { it.id to it.name }.toMutableMap()
+        val me = byId[myId]
         val account =
             Account(
                 userId = myId,
@@ -2505,8 +1680,18 @@ class MaxClient : MaxApi {
                 lastName = me?.lastName,
                 avatarUrl = me?.avatarUrl,
                 twoFaEnabled = me?.twoFaEnabled,
+                link = me?.link,
             )
-        val contactsList = fetched.filter { it.id != myId }.sortedBy { it.name.lowercase() }
+        // Non-contacts carry status=REMOVED and blocked accounts carry status=BLOCKED:
+        // exclude them from the Contacts roster while keeping them in `peers` for dialog avatars.
+        val contactsList =
+            allUsers
+                .filter { it.id != myId && !it.notContact && !it.blocked }
+                .sortedBy { it.name.lowercase() }
+        val peers =
+            allUsers
+                .filter { it.id != myId && (it.notContact || it.blocked) }
+                .associateBy { it.id }
 
         // --- chats ---
         val chats =
@@ -2517,9 +1702,7 @@ class MaxClient : MaxApi {
 
         // presence = {userId: {seen: <unixSec>, status: <int>}} — a user is online
         // when a `status` field is present (offline entries carry only `seen`).
-        // Newer servers no longer put presence in the login reply; ask for the people we
-        // talk to explicitly (this also subscribes us to their NOTIF_PRESENCE pushes).
-        val presence = presenceIn(payload["presence"]) + fetchPresence(contactsList.map { it.id })
+        val presence = presenceIn(payload["presence"]) + fetchedPresence
         val online = presence.filterValues { it.online }.keys
 
         // The server returns a (possibly rolled) login token here — persist it.
@@ -2545,17 +1728,18 @@ class MaxClient : MaxApi {
         val pollsInDialogs =
             (server?.get("polls-in-p2p-chats") as? JsonPrimitive)?.let { it.asBoolean() ?: ((it.intOrNullSafe() ?: 0) != 0) } ?: false
         return SyncResult(
-            account,
-            chats,
-            names,
-            contactsList,
-            online,
-            refreshedToken,
-            presence,
-            privacy,
-            reactionsMenu,
-            pinLimit,
-            pollsInDialogs,
+            account = account,
+            chats = chats,
+            contacts = names,
+            contactsList = contactsList,
+            online = online,
+            refreshedToken = refreshedToken,
+            presence = presence,
+            privacy = privacy,
+            reactionsMenu = reactionsMenu,
+            pinLimit = pinLimit,
+            pollsInDialogs = pollsInDialogs,
+            peers = peers,
         )
     }
 
@@ -2625,23 +1809,6 @@ class MaxClient : MaxApi {
         payload.errorCode()?.let { error(payload.serverMessage("Не удалось найти сообщения")) }
         return parseMessageHits(payload, chatId)
     }
-
-    /** The message hits of a MSG_SEARCH / CHAT_SEARCH reply; results without a message (chats, channels) are skipped. */
-    internal fun parseMessageHits(
-        payload: JsonObject,
-        chatId: Long?,
-    ): List<MessageHit> =
-        (payload["result"] as? JsonArray).orEmptyList().mapNotNull { el ->
-            val o = el as? JsonObject ?: return@mapNotNull null
-            val chat = o["chat"] as? JsonObject
-            val cid =
-                (o["chatId"] as? JsonPrimitive)?.longOrNullSafe()
-                    ?: (chat?.get("id") as? JsonPrimitive)?.longOrNullSafe()
-                    ?: chatId
-                    ?: return@mapNotNull null
-            val message = (o["message"] as? JsonObject)?.let { parseMessage(it, cid) } ?: return@mapNotNull null
-            MessageHit(message, chat?.let { parseChat(it, emptyMap()) })
-        }
 
     // ---------------------------------------------------------------------
     // Messages
@@ -2761,7 +1928,7 @@ class MaxClient : MaxApi {
                                 put("messageId", replyMid)
                             }
                         } else {
-                            put("link", kotlinx.serialization.json.JsonNull)
+                            put("link", JsonNull)
                         }
                     }
                     put("notify", true)
@@ -2946,6 +2113,42 @@ class MaxClient : MaxApi {
         }
     }
 
+    private suspend fun requestSingleUploadSlot(
+        opcode: Int,
+        subjectGenitive: String,
+        uploadType: Int? = null,
+    ): Pair<JsonObject, String> {
+        val data =
+            transport.request(
+                opcode,
+                buildJsonObject {
+                    if (uploadType != null) put("type", uploadType)
+                    put("count", 1)
+                },
+            )
+        val info =
+            data["info"]?.jsonArray?.firstOrNull()?.jsonObject
+                ?: error(data.serverMessage("Не удалось начать загрузку $subjectGenitive"))
+        val url =
+            info["url"]?.jsonPrimitive?.contentOrNullSafe()
+                ?: error("Нет ссылки для загрузки $subjectGenitive")
+        return info to url
+    }
+
+    private suspend fun uploadContentToSlot(
+        url: String,
+        fileName: String,
+        mime: String,
+        content: MediaContent,
+        onProgress: ((Float) -> Unit)?,
+        subjectGenitive: String,
+    ) {
+        val response = putContent(url, fileName, mime, content, onProgress)
+        if (!response.status.isSuccess()) {
+            error("Загрузка $subjectGenitive не удалась (${response.status.value})")
+        }
+    }
+
     override suspend fun uploadVideo(
         content: MediaContent,
         fileName: String,
@@ -2953,18 +2156,13 @@ class MaxClient : MaxApi {
         onProgress: ((Float) -> Unit)?,
     ): OutAttach.Video {
         // 1) Request an upload slot: {info:[{url, videoId, token}]}.
-        val data = transport.request(OP_VIDEO_UPLOAD, buildJsonObject { put("count", 1) })
-        val info =
-            data["info"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: error(data.serverMessage("Не удалось начать загрузку видео"))
-        val url = info["url"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Нет ссылки для загрузки видео")
+        val (info, url) = requestSingleUploadSlot(OP_VIDEO_UPLOAD, subjectGenitive = "видео")
         val videoId = info["videoId"]?.jsonPrimitive?.longOrNullSafe() ?: error("Сервер не вернул videoId")
         val token = info["token"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Сервер не вернул токен видео")
         // 2) Stream the content up (single range covering the whole file).
-        val response = putContent(url, fileName, mime, content, onProgress)
-        if (!response.status.isSuccess()) error("Загрузка видео не удалась (${response.status.value})")
+        uploadContentToSlot(url, fileName, mime, content, onProgress, subjectGenitive = "видео")
         // 3) Wait for the server to finish processing (NOTIF_ATTACH with our videoId).
-        withTimeoutOrNull(60_000) { videoReadyFlow.first { it == videoId } }
+        withTimeoutOrNull(attachReadyTimeoutMs) { videoReadyFlow.first { it == videoId } }
             ?: error("Видео не было обработано сервером вовремя")
         return OutAttach.Video(videoId, token)
     }
@@ -3021,9 +2219,9 @@ class MaxClient : MaxApi {
                 val buffered =
                     content
                         .openChannel()
-                        .readRemaining(MAX_BUFFERED_UPLOAD_BYTES + 1L)
+                        .readRemaining(maxBufferedUploadBytes + 1L)
                         .readByteArray()
-                if (buffered.size > MAX_BUFFERED_UPLOAD_BYTES) {
+                if (buffered.size > maxBufferedUploadBytes) {
                     error("Файл слишком большой для отправки")
                 }
                 ByteArrayContent(buffered, contentTypeOf(mime))
@@ -3048,21 +2246,14 @@ class MaxClient : MaxApi {
         durationSeconds: Int,
         onProgress: ((Float) -> Unit)?,
     ): OutAttach.VideoNote {
-        val data =
-            transport.request(
+        val (info, url) =
+            requestSingleUploadSlot(
                 OP_VIDEO_UPLOAD,
-                buildJsonObject {
-                    put("type", UPLOAD_TYPE_VIDEO_MESSAGE)
-                    put("count", 1)
-                },
+                subjectGenitive = "видеосообщения",
+                uploadType = UPLOAD_TYPE_VIDEO_MESSAGE,
             )
-        val info =
-            data["info"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: error(data.serverMessage("Не удалось начать загрузку видеосообщения"))
-        val url = info["url"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Нет ссылки для загрузки видеосообщения")
         val token = info["token"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Сервер не вернул токен видео")
-        val response = putContent(url, "video_note.mp4", "video/mp4", content, onProgress)
-        if (!response.status.isSuccess()) error("Загрузка видеосообщения не удалась (${response.status.value})")
+        uploadContentToSlot(url, "video_note.mp4", "video/mp4", content, onProgress, subjectGenitive = "видеосообщения")
         return OutAttach.VideoNote(token = token, durationSeconds = durationSeconds)
     }
 
@@ -3073,21 +2264,14 @@ class MaxClient : MaxApi {
     ): OutAttach.Voice {
         // VIDEO_UPLOAD serves every media kind; `type` picks which. 2 = AUDIO, per the
         // official client's upload request (0 VIDEO, 1 VIDEO_MESSAGE, 2 AUDIO).
-        val data =
-            transport.request(
+        val (info, url) =
+            requestSingleUploadSlot(
                 OP_VIDEO_UPLOAD,
-                buildJsonObject {
-                    put("type", UPLOAD_TYPE_AUDIO)
-                    put("count", 1)
-                },
+                subjectGenitive = "аудио",
+                uploadType = UPLOAD_TYPE_AUDIO,
             )
-        val info =
-            data["info"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: error(data.serverMessage("Не удалось начать загрузку аудио"))
-        val url = info["url"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Нет ссылки для загрузки аудио")
         val token = info["token"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Сервер не вернул токен аудио")
-        val response = putContent(url, "voice.m4a", "audio/mp4", content, onProgress)
-        if (!response.status.isSuccess()) error("Загрузка аудио не удалась (${response.status.value})")
+        uploadContentToSlot(url, "voice.m4a", "audio/mp4", content, onProgress, subjectGenitive = "аудио")
         // No wait for a processing notification here, unlike video and file uploads:
         // the server doesn't appear to announce audio, so waiting for one stalled every
         // voice message for the full timeout with its progress ring already full. The
@@ -3103,15 +2287,10 @@ class MaxClient : MaxApi {
         onProgress: ((Float) -> Unit)?,
     ): OutAttach.File {
         // Mirrors uploadVideo: {info:[{url, fileId, token}]} -> POST bytes -> await ready.
-        val data = transport.request(OP_FILE_UPLOAD, buildJsonObject { put("count", 1) })
-        val info =
-            data["info"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?: error(data.serverMessage("Не удалось начать загрузку файла"))
-        val url = info["url"]?.jsonPrimitive?.contentOrNullSafe() ?: error("Нет ссылки для загрузки файла")
+        val (info, url) = requestSingleUploadSlot(OP_FILE_UPLOAD, subjectGenitive = "файла")
         val fileId = info["fileId"]?.jsonPrimitive?.longOrNullSafe() ?: error("Сервер не вернул fileId")
-        val response = putContent(url, fileName, mime, content, onProgress)
-        if (!response.status.isSuccess()) error("Загрузка файла не удалась (${response.status.value})")
-        withTimeoutOrNull(60_000) { fileReadyFlow.first { it == fileId } }
+        uploadContentToSlot(url, fileName, mime, content, onProgress, subjectGenitive = "файла")
+        withTimeoutOrNull(attachReadyTimeoutMs) { fileReadyFlow.first { it == fileId } }
             ?: error("Файл не был обработан сервером вовремя")
         return OutAttach.File(fileId)
     }
@@ -3184,9 +2363,7 @@ class MaxClient : MaxApi {
         // The reply carries the chat on success. Its exact shape isn't documented, so
         // both spellings are tried and a miss is not an error — the caller re-syncs and
         // finds the chat by its link instead.
-        val chat =
-            (payload["chat"] as? JsonObject)
-                ?: (payload["chats"] as? JsonArray)?.firstOrNull()?.jsonObject
+        val chat = payload.extractChatObject()
         if (chat == null && payload["error"] != null) {
             error(payload.serverMessage("Не удалось перейти по ссылке"))
         }
@@ -3195,8 +2372,7 @@ class MaxClient : MaxApi {
 
     override suspend fun leaveGroup(chatId: Long) {
         // CHAT_LEAVE payload is just {chatId}.
-        val payload = transport.request(OP_LEAVE_CHAT, buildJsonObject { put("chatId", chatId) })
-        payload.errorCode()?.let { error(payload.serverMessage("Не удалось выйти из чата")) }
+        requestChecked(OP_LEAVE_CHAT, buildJsonObject { put("chatId", chatId) }, "Не удалось выйти из чата")
     }
 
     /**
@@ -3213,10 +2389,7 @@ class MaxClient : MaxApi {
                 // slow or unsupported opcode must not hold the sheet hostage.
                 timeoutMs = 10_000,
             )
-        val chat =
-            (payload["chat"] as? JsonObject)
-                ?: (payload["chats"] as? JsonArray)?.firstOrNull()?.jsonObject
-        return chat?.let { parseChat(it, emptyMap()) }?.readMarks ?: emptyMap()
+        return payload.extractChatObject()?.let { parseChat(it, emptyMap()) }?.readMarks ?: emptyMap()
     }
 
     override suspend fun approveQrLogin(qrLink: String) {
@@ -3241,8 +2414,7 @@ class MaxClient : MaxApi {
             .mapNotNull { el ->
                 val member = el.jsonObject
                 // Each member wraps a `contact` object with the user's id/name/avatar.
-                (member["contact"]?.jsonObject ?: member)
-                    .let { parseUser(it) }
+                parseUser(member["contact"]?.jsonObject ?: member)
             }
     }
 
@@ -3383,374 +2555,6 @@ class MaxClient : MaxApi {
             ?: msgObj?.get("chatId")?.jsonPrimitive?.longOrNullSafe()
     }
 
-    // ---------------------------------------------------------------------
-    // Helpers
-    // ---------------------------------------------------------------------
-
-    internal fun parseMessage(
-        obj: JsonObject,
-        chatId: Long,
-    ): Message? {
-        // A forwarded message carries its real content (text + attaches) inside
-        // link.message; the outer object is empty. Parse content from there, but keep
-        // the outer id/sender/time/status (sender = who forwarded it).
-        val link = obj["link"] as? JsonObject
-        val linkType = link?.get("type")?.jsonPrimitive?.contentOrNullSafe()
-        val forwardObj = if (linkType == "FORWARD") link?.get("message") as? JsonObject else null
-        val content = forwardObj ?: obj
-        val forwardedFrom = forwardObj?.get("sender")?.jsonPrimitive?.longOrNullSafe()
-
-        val baseText = localize(content["text"]?.jsonPrimitive?.contentOrNullSafe() ?: "")
-        val attaches = content["attaches"]?.jsonArray.orEmptyList()
-        // Formatting runs (`elements`): {type, from (absent = 0), length, attributes:{url}}.
-        // Offsets index the server's text, so they are dropped if we replaced it.
-        val spans =
-            if (baseText != content["text"]?.jsonPrimitive?.contentOrNullSafe()) {
-                emptyList()
-            } else {
-                (content["elements"] as? JsonArray).orEmptyList().mapNotNull { el ->
-                    val e = el as? JsonObject ?: return@mapNotNull null
-                    val type = e["type"]?.jsonPrimitive?.contentOrNullSafe() ?: return@mapNotNull null
-                    val length = e["length"]?.jsonPrimitive?.intOrNullSafe() ?: return@mapNotNull null
-                    TextSpan(
-                        type = type,
-                        from = e["from"]?.jsonPrimitive?.intOrNullSafe() ?: 0,
-                        length = length,
-                        url = (e["attributes"] as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNullSafe(),
-                    )
-                }
-            }
-        // A bot's buttons: {callbackId, keyboard: {buttons: rows of {text, type, url?, payload?…}}}.
-        val keyboard =
-            attaches.firstNotNullOfOrNull { el ->
-                (el as? JsonObject)?.takeIf { it["_type"]?.jsonPrimitive?.contentOrNullSafe() == "INLINE_KEYBOARD" }
-            }
-        val callbackId = keyboard?.get("callbackId")?.jsonPrimitive?.contentOrNullSafe()
-        val buttons =
-            ((keyboard?.get("keyboard") as? JsonObject)?.get("buttons") as? JsonArray)
-                .orEmptyList()
-                .mapNotNull { row ->
-                    (row as? JsonArray)
-                        ?.mapNotNull { btn ->
-                            val o = btn as? JsonObject ?: return@mapNotNull null
-                            val label = o["text"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null } ?: return@mapNotNull null
-                            BotButton(
-                                text = label,
-                                url = o["url"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null },
-                                type = o["type"]?.jsonPrimitive?.contentOrNullSafe(),
-                                payload = o["payload"]?.jsonPrimitive?.contentOrNullSafe(),
-                                callbackId = callbackId,
-                            )
-                        }?.ifEmpty { null }
-                }
-        // `url` is the sticker's still image for every kind; a LOTTIE one also has a
-        // `lottieUrl` (Lottie JSON) we can't play, so the still stands in for it.
-        val stickerUrl =
-            attaches.firstNotNullOfOrNull { el ->
-                (el as? JsonObject)
-                    ?.takeIf { it["_type"]?.jsonPrimitive?.contentOrNullSafe() == "STICKER" }
-                    ?.let { (it["url"] ?: it["baseUrl"])?.jsonPrimitive?.contentOrNullSafe() }
-            }
-        // A SHARE attach is a link preview: {url, title, description, image:{url}}.
-        val linkPreview =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = el.jsonObject
-                if (a["_type"]?.jsonPrimitive?.contentOrNullSafe() != "SHARE") {
-                    null
-                } else {
-                    val u = (a["url"] ?: a["link"])?.jsonPrimitive?.contentOrNullSafe()
-                    if (u.isNullOrBlank()) {
-                        null
-                    } else {
-                        LinkPreview(
-                            url = u,
-                            title = a["title"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null },
-                            description = a["description"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null },
-                            imageUrl =
-                                a["image"]
-                                    ?.jsonObject
-                                    ?.get("url")
-                                    ?.jsonPrimitive
-                                    ?.contentOrNullSafe(),
-                        )
-                    }
-                }
-            }
-
-        val poll =
-            attaches.firstNotNullOfOrNull { el ->
-                (el as? JsonObject)?.takeIf { it["_type"]?.jsonPrimitive?.contentOrNullSafe() == "POLL" }?.let(::parsePoll)
-            }
-
-        fun JsonObject.typed(type: String) = takeIf { it["_type"]?.jsonPrimitive?.contentOrNullSafe() == type }
-        val location =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = (el as? JsonObject)?.typed("LOCATION") ?: return@firstNotNullOfOrNull null
-                val lat = a["latitude"]?.jsonPrimitive?.contentOrNullSafe()?.toDoubleOrNull() ?: return@firstNotNullOfOrNull null
-                val lon = a["longitude"]?.jsonPrimitive?.contentOrNullSafe()?.toDoubleOrNull() ?: return@firstNotNullOfOrNull null
-                GeoPoint(lat, lon)
-            }
-        val contact =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = (el as? JsonObject)?.typed("CONTACT") ?: return@firstNotNullOfOrNull null
-                val vcf = a["vcfBody"]?.jsonPrimitive?.contentOrNullSafe()
-                val name =
-                    a["name"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null }
-                        ?: listOfNotNull(a["firstName"], a["lastName"])
-                            .mapNotNull { it.jsonPrimitive.contentOrNullSafe() }
-                            .joinToString(" ")
-                            .ifBlank { null }
-                        ?: vcf?.let {
-                            Regex("""(?m)^FN[^:]*:(.+)$""")
-                                .find(it)
-                                ?.groupValues
-                                ?.get(1)
-                                ?.trim()
-                        }
-                        ?: "Контакт"
-                ContactCard(
-                    userId = a["contactId"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                    name = name,
-                    phone =
-                        a["phone"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null }
-                            ?: vcf?.let {
-                                Regex("""(?m)^TEL[^:]*:(.+)$""")
-                                    .find(it)
-                                    ?.groupValues
-                                    ?.get(1)
-                                    ?.trim()
-                            },
-                )
-            }
-        // Images/videos we render inline (PHOTO baseUrl, VIDEO thumbnail).
-        val media =
-            attaches.mapNotNull { el ->
-                val a = el.jsonObject
-                val w = a["width"]?.jsonPrimitive?.intOrNullSafe() ?: 0
-                val h = a["height"]?.jsonPrimitive?.intOrNullSafe() ?: 0
-                when (a["_type"]?.jsonPrimitive?.contentOrNullSafe()) {
-                    "PHOTO" ->
-                        a["baseUrl"]
-                            ?.jsonPrimitive
-                            ?.contentOrNullSafe()
-                            ?.let { MediaAttach(MediaType.PHOTO, it, w, h) }
-                    "VIDEO" ->
-                        a["thumbnail"]
-                            ?.jsonPrimitive
-                            ?.contentOrNullSafe()
-                            ?.let {
-                                MediaAttach(
-                                    type = MediaType.VIDEO,
-                                    url = it,
-                                    width = w,
-                                    height = h,
-                                    videoId = a["videoId"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                                    durationSec = a["duration"]?.jsonPrimitive?.intOrNullSafe() ?: 0,
-                                    // A round video message carries a videoType; an
-                                    // unexpected value simply renders as a plain video.
-                                    isVideoNote =
-                                        a["videoType"]?.jsonPrimitive?.intOrNullSafe() == VIDEO_TYPE_VIDEO_NOTE,
-                                )
-                            }
-                    else -> null
-                }
-            }
-        // Downloadable file attachments (rendered as tappable rows, not text).
-        val files =
-            attaches.mapNotNull { el ->
-                val a = el.jsonObject
-                if (a["_type"]?.jsonPrimitive?.contentOrNullSafe() != "FILE") {
-                    null
-                } else {
-                    val fileId = a["fileId"]?.jsonPrimitive?.longOrNullSafe() ?: return@mapNotNull null
-                    FileAttach(
-                        fileId = fileId,
-                        name =
-                            a["name"]
-                                ?.jsonPrimitive
-                                ?.contentOrNullSafe()
-                                ?.cleanFileName()
-                                ?.ifBlank { null }
-                                ?: "Файл",
-                        size = a["size"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                    )
-                }
-            }
-        val voice =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = el.jsonObject
-                if (a["_type"]?.jsonPrimitive?.contentOrNullSafe() != "AUDIO") return@firstNotNullOfOrNull null
-                val audioId = a["audioId"]?.jsonPrimitive?.longOrNullSafe() ?: return@firstNotNullOfOrNull null
-                VoiceAttach(
-                    audioId = audioId,
-                    durationSeconds = audioDurationSeconds(a["duration"]?.jsonPrimitive?.longOrNullSafe()),
-                    waveform = parseWaveform(a["wave"]),
-                    token = a["token"]?.jsonPrimitive?.contentOrNullSafe(),
-                )
-            }
-        // Non-renderable attaches still get a text label so they aren't invisible.
-        // For SHARE we surface the actual URL/title so it renders as a tappable link.
-        val mediaLabel =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = el.jsonObject
-                when (a["_type"]?.jsonPrimitive?.contentOrNullSafe()) {
-                    // Only as a stand-in: a voice attach we could parse gets a real
-                    // bubble instead, and its chat-list line comes from previewLabel().
-                    "AUDIO" -> if (voice == null) "🎵 Голосовое сообщение" else null
-                    else -> null
-                }
-            }
-        // System/service messages carry a CONTROL attach: an `event` (new/add/remove/
-        // join/leave/title/…), the `userId` who acted, affected `userIds`, and maybe
-        // a `title` or a ready-made `message`/`shortMessage` text.
-        val control =
-            attaches.firstNotNullOfOrNull { el ->
-                val a = el.jsonObject
-                if (a["_type"]?.jsonPrimitive?.contentOrNullSafe() == "CONTROL") a else null
-            }
-        val controlText = control?.let { (it["message"] ?: it["shortMessage"])?.jsonPrimitive?.contentOrNullSafe() }
-        val service =
-            control?.get("event")?.jsonPrimitive?.contentOrNullSafe()?.let { event ->
-                ServiceEvent(
-                    event = event,
-                    actorId =
-                        control["userId"]?.jsonPrimitive?.longOrNullSafe()
-                            ?: obj["sender"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                    userIds =
-                        control["userIds"]
-                            ?.jsonArray
-                            .orEmptyList()
-                            .mapNotNull { it.jsonPrimitive.longOrNullSafe() },
-                    title = control["title"]?.jsonPrimitive?.contentOrNullSafe()?.ifBlank { null },
-                    message = controlText?.ifBlank { null },
-                )
-            }
-        // A CALL attach is a call-history entry: {callType, hangupType, duration(ms), contactIds}.
-        // It carries no text, so without a label the bubble renders empty.
-        val callLabel =
-            attaches
-                .firstNotNullOfOrNull { el ->
-                    el.jsonObject.takeIf { it["_type"]?.jsonPrimitive?.contentOrNullSafe() == "CALL" }
-                }?.let { a ->
-                    val isVideo = a["callType"]?.jsonPrimitive?.contentOrNullSafe() == "VIDEO"
-                    val kind = if (isVideo) "видеозвонок" else "звонок"
-                    val durMs = a["duration"]?.jsonPrimitive?.longOrNullSafe() ?: 0L
-                    val outgoing = (obj["sender"]?.jsonPrimitive?.longOrNullSafe() ?: 0L) == myId
-                    when {
-                        durMs > 0 -> {
-                            val secs = durMs / 1000
-                            val mmss = "${secs / 60}:${(secs % 60).toString().padStart(2, '0')}"
-                            (if (outgoing) "Исходящий $kind" else "Входящий $kind") + " · $mmss"
-                        }
-                        outgoing -> "Отменённый $kind"
-                        else -> "Пропущенный $kind"
-                    }.replaceFirstChar { it.uppercase() }
-                }
-        // A call entry renders as a centered system chip (see [service]), never an
-        // editable/repliable bubble — so it does NOT go into the message text.
-        val callService =
-            callLabel?.let {
-                ServiceEvent(
-                    event = "call",
-                    actorId = obj["sender"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                    message = it,
-                )
-            }
-        val text =
-            buildString {
-                append(if (baseText.isNotEmpty()) baseText else (controlText ?: ""))
-                if (mediaLabel != null) {
-                    if (isNotEmpty()) append('\n')
-                    append(mediaLabel)
-                }
-            }
-        val sender = obj["sender"]?.jsonPrimitive?.longOrNullSafe() ?: 0L
-        val time = obj["time"]?.jsonPrimitive?.longOrNullSafe() ?: 0L
-        val id = obj["id"]?.jsonPrimitive?.contentOrNullSafe()
-        val cid = obj["cid"]?.jsonPrimitive?.longOrNullSafe()
-        // Server `status`: 3 == READ (per the maxplus reference), otherwise treat as SENT.
-        val status =
-            when (obj["status"]?.jsonPrimitive?.intOrNullSafe()) {
-                null -> MessageStatus.UNKNOWN
-                3 -> MessageStatus.READ
-                else -> MessageStatus.SENT
-            }
-        val reactions = parseReactions(obj["reactionInfo"]?.jsonObject)
-        // A reply carries the quoted message inline under link.message (type REPLY).
-        val replyTo =
-            (obj["link"] as? JsonObject)
-                ?.takeIf { it["type"]?.jsonPrimitive?.contentOrNullSafe() == "REPLY" }
-                ?.get("message")
-                ?.let { it as? JsonObject }
-                ?.let { q ->
-                    ReplyInfo(
-                        messageId = q["id"]?.jsonPrimitive?.contentOrNullSafe(),
-                        senderId = q["sender"]?.jsonPrimitive?.longOrNullSafe() ?: 0L,
-                        text = localize(q["text"]?.jsonPrimitive?.contentOrNullSafe() ?: "").ifBlank { "Вложение" },
-                    )
-                }
-        // A CONTROL service event takes precedence; otherwise a call entry is its own
-        // service chip.
-        val effectiveService = service ?: callService
-        // Skip empty service messages with no text, no media and no id.
-        if (text.isEmpty() &&
-            media.isEmpty() &&
-            files.isEmpty() &&
-            linkPreview == null &&
-            effectiveService == null &&
-            stickerUrl == null &&
-            poll == null &&
-            location == null &&
-            contact == null &&
-            id == null
-        ) {
-            return null
-        }
-        return Message(
-            id = id,
-            cid = cid,
-            chatId = chatId,
-            senderId = sender,
-            text = text,
-            time = time,
-            status = status,
-            media = media,
-            reactions = reactions,
-            replyTo = replyTo,
-            files = files,
-            forwardedFrom = forwardedFrom,
-            linkPreview = linkPreview,
-            service = effectiveService,
-            voice = voice,
-            edited = content["status"]?.jsonPrimitive?.contentOrNullSafe() == "EDITED",
-            spans = spans,
-            buttons = buttons,
-            stickerUrl = stickerUrl,
-            views = (obj["stats"] as? JsonObject)?.get("views")?.jsonPrimitive?.intOrNullSafe() ?: 0,
-            poll = poll,
-            location = location,
-            contact = contact,
-        )
-    }
-
-    /**
-     * Parses `reactionInfo = {counters:[{reaction, count}], totalCount, yourReaction}`.
-     * `reaction`/`yourReaction` may be a bare emoji string or an object with an `id`.
-     */
-    private fun parseReactions(info: JsonObject?): List<Reaction> {
-        if (info == null) return emptyList()
-        val mine = emojiOf(info["yourReaction"])
-        return info["counters"]
-            ?.jsonArray
-            .orEmptyList()
-            .mapNotNull { el ->
-                val c = el.jsonObject
-                val emoji = emojiOf(c["reaction"]) ?: return@mapNotNull null
-                val count = c["count"]?.jsonPrimitive?.intOrNullSafe() ?: 0
-                Reaction(emoji, count, mine = emoji == mine)
-            }
-    }
-
     /** Tells the server we've read everything up to [messageId] in [chatId]. */
     override suspend fun markRead(
         chatId: Long,
@@ -3812,328 +2616,3 @@ class MaxClient : MaxApi {
         runCatching { transport.notify(OP_LOG, payload) }
     }
 }
-
-/** Formatting runs in the wire shape: `{type, from, length, attributes: {url}?}` (UTF-16 offsets, as Kotlin's). */
-internal fun List<TextSpan>.toElements(): JsonArray =
-    buildJsonArray {
-        forEach { span ->
-            addJsonObject {
-                put("type", span.type)
-                put("from", span.from)
-                put("length", span.length)
-                span.url?.let { url -> putJsonObject("attributes") { put("url", url) } }
-            }
-        }
-    }
-
-/** A POLL attach: {pollId, title, settings, answers: [{answerId, text}], state}. */
-internal fun parsePoll(a: JsonObject): Poll? {
-    val pollId = a["pollId"]?.jsonPrimitive?.longOrNullSafe() ?: return null
-    val answers =
-        (a["answers"] as? JsonArray).orEmptyList().mapNotNull { el ->
-            val o = el as? JsonObject ?: return@mapNotNull null
-            PollAnswer(
-                o["answerId"]?.jsonPrimitive?.intOrNullSafe() ?: return@mapNotNull null,
-                o["text"]?.jsonPrimitive?.contentOrNullSafe() ?: "",
-            )
-        }
-    return Poll(
-        pollId = pollId,
-        title = a["title"]?.jsonPrimitive?.contentOrNullSafe() ?: "",
-        settings = a["settings"]?.jsonPrimitive?.intOrNullSafe() ?: 0,
-        answers = answers,
-    ).withState(a["state"] as? JsonObject)
-}
-
-/**
- * [state] = {total, result: [{answerId, voteCount, options}]} applied to this poll; bit 1 of
- * `options` marks the answer we voted for. A missing state leaves the poll as it is.
- */
-internal fun Poll.withState(state: JsonObject?): Poll {
-    if (state == null) return this
-    val results =
-        (state["result"] as? JsonArray)
-            .orEmptyList()
-            .mapNotNull { el ->
-                val o = el as? JsonObject ?: return@mapNotNull null
-                (o["answerId"]?.jsonPrimitive?.intOrNullSafe() ?: return@mapNotNull null) to o
-            }.toMap()
-    return copy(
-        total = state["total"]?.jsonPrimitive?.intOrNullSafe() ?: total,
-        answers =
-            answers.map { a ->
-                val r = results[a.id]
-                a.copy(
-                    votes = r?.get("voteCount")?.jsonPrimitive?.intOrNullSafe() ?: 0,
-                    mine = ((r?.get("options")?.jsonPrimitive?.intOrNullSafe() ?: 0) and 1) != 0,
-                )
-            },
-    )
-}
-
-private fun idsIn(el: JsonElement?): List<Long> =
-    (el as? JsonArray).orEmptyList().mapNotNull { e ->
-        (e as? JsonPrimitive)?.longOrNullSafe()
-            ?: (e as? JsonObject)?.let { o -> (o["id"] ?: o["stickerId"]) as? JsonPrimitive }?.longOrNullSafe()
-    }
-
-/**
- * An ASSETS_UPDATE (STICKER) reply: every sticker-set id in section order, and the recent
- * stickers' ids (a RECENTS section, or `recentsList`).
- */
-internal fun parseStickerSections(p: JsonObject): Pair<List<Long>, List<Long>> {
-    val sections = (p["sections"] as? JsonArray).orEmptyList().mapNotNull { it as? JsonObject }
-    val sets = sections.flatMap { idsIn(it["stickerSets"]) }.distinct()
-    val recents = sections.filter { (it["type"] as? JsonPrimitive)?.contentOrNullSafe() == "RECENTS" }.flatMap { idsIn(it["stickers"]) }
-    return sets to (recents + idsIn(p["recentsList"])).distinct()
-}
-
-/** ASSETS_GET_BY_IDS (STICKER_SET): `{stickerSets: [{id, name, iconUrl, stickers: [ids]}]}`. */
-internal fun parseStickerSets(p: JsonObject): List<StickerSet> =
-    (p["stickerSets"] as? JsonArray).orEmptyList().mapNotNull { el ->
-        val o = el as? JsonObject ?: return@mapNotNull null
-        StickerSet(
-            id = (o["id"] as? JsonPrimitive)?.longOrNullSafe() ?: return@mapNotNull null,
-            name = (o["name"] as? JsonPrimitive)?.contentOrNullSafe() ?: "",
-            iconUrl = (o["iconUrl"] as? JsonPrimitive)?.contentOrNullSafe()?.ifBlank { null },
-            stickerIds = idsIn(o["stickers"]),
-        )
-    }
-
-/** ASSETS_GET_BY_IDS (STICKER): stickers with a still image; `url` is that image for every kind. */
-internal fun parseStickers(p: JsonObject): List<Sticker> =
-    (p["stickers"] as? JsonArray).orEmptyList().mapNotNull { el ->
-        val o = el as? JsonObject ?: return@mapNotNull null
-        Sticker(
-            id = (o["id"] as? JsonPrimitive)?.longOrNullSafe() ?: return@mapNotNull null,
-            url = (o["url"] as? JsonPrimitive)?.contentOrNullSafe()?.ifBlank { null } ?: return@mapNotNull null,
-        )
-    }
-
-// The keys of a per-chat CONFIG entry (OFF-25 dc2 o=15 writes them; ss2 reads them back).
-private val CHAT_SETTING_KEYS = setOf("dontDisturbUntil", "favIndex", "sound", "vibr", "led")
-
-/**
- * One chat's entry for a CONFIG (op 22) `settings.chats` write, as the official builder makes it: always
- * `dontDisturbUntil`, `sound`, `vibr` and `led` (false when unknown), and `favIndex` when it has one. Starts
- * from [stored], the chat's `config.chats.<id>` as last known, and sets [key] to [value].
- */
-internal fun chatSettingsEntry(
-    stored: JsonObject?,
-    key: String,
-    value: Long,
-): JsonObject {
-    val kept = stored.orEmpty().filter { (k, v) -> k in CHAT_SETTING_KEYS && v is JsonPrimitive && v !is JsonNull }
-    val defaults =
-        mapOf(
-            "dontDisturbUntil" to JsonPrimitive(0),
-            "sound" to JsonPrimitive(false),
-            "vibr" to JsonPrimitive(false),
-            "led" to JsonPrimitive(false),
-        )
-    return JsonObject(defaults + kept + (key to JsonPrimitive(value)))
-}
-
-/** Folders from a FOLDERS_GET reply (`folders`) or a push/update reply (`folder`), with `foldersOrder` when sent. */
-internal fun parseFolders(p: JsonObject): FoldersUpdate {
-    fun ids(el: JsonElement?) = (el as? JsonArray).orEmptyList().mapNotNull { (it as? JsonPrimitive)?.longOrNullSafe() }
-    val folders =
-        ((p["folders"] as? JsonArray).orEmptyList() + listOfNotNull(p["folder"])).mapNotNull { el ->
-            val o = el as? JsonObject ?: return@mapNotNull null
-            ChatFolder(
-                id = (o["id"] as? JsonPrimitive)?.contentOrNullSafe()?.ifBlank { null } ?: return@mapNotNull null,
-                title = (o["title"] as? JsonPrimitive)?.contentOrNullSafe() ?: "",
-                include = ids(o["include"]),
-                favorites = ids(o["favorites"]),
-                filters = o["filters"] as? JsonArray ?: JsonArray(emptyList()),
-                options = o["options"] as? JsonArray ?: JsonArray(emptyList()),
-            )
-        }
-    val order = (p["foldersOrder"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNullSafe() }
-    return FoldersUpdate(folders, order)
-}
-
-/** A reaction's emoji: a bare string, or an object with an `id` (or `reaction`). */
-private fun emojiOf(node: JsonElement?): String? =
-    when (node) {
-        is JsonObject -> node["id"]?.jsonPrimitive?.contentOrNullSafe() ?: node["reaction"]?.jsonPrimitive?.contentOrNullSafe()
-        else -> (node as? JsonPrimitive)?.contentOrNullSafe()
-    }
-
-/** Extracts tokenAttrs.LOGIN.token if present. */
-private fun JsonObject.loginToken(): String? =
-    this["tokenAttrs"]
-        ?.jsonObject
-        ?.get("LOGIN")
-        ?.jsonObject
-        ?.get("token")
-        ?.jsonPrimitive
-        ?.contentOrNullSafe()
-
-/** Extracts tokenAttrs.REGISTER.token if present (returned for unregistered phones). */
-private fun JsonObject.registerToken(): String? =
-    this["tokenAttrs"]
-        ?.jsonObject
-        ?.get("REGISTER")
-        ?.jsonObject
-        ?.get("token")
-        ?.jsonPrimitive
-        ?.contentOrNullSafe()
-
-/** The id of the first server-offered preset avatar, if any. */
-private fun JsonObject.firstPresetAvatarId(): Long? =
-    this["presetAvatars"]
-        ?.jsonArray
-        ?.firstOrNull()
-        ?.jsonObject
-        ?.get("avatars")
-        ?.jsonArray
-        ?.firstOrNull()
-        ?.jsonObject
-        ?.get("id")
-        ?.jsonPrimitive
-        ?.longOrNullSafe()
-
-/** Extracts the 2FA challenge trackId (passwordChallenge may be a string or an object). */
-private fun JsonObject.passwordTrackId(): String? {
-    val challenge = this["passwordChallenge"] ?: return null
-    (challenge as? JsonObject)?.let { obj ->
-        return (obj["trackId"] ?: obj["track_id"])?.jsonPrimitive?.contentOrNullSafe()
-    }
-    return challenge.jsonPrimitive.contentOrNullSafe()
-}
-
-/** Optional password hint from the passwordChallenge. */
-private fun JsonObject.passwordHint(): String? = (this["passwordChallenge"] as? JsonObject)?.get("hint")?.jsonPrimitive?.contentOrNullSafe()
-
-/** Masked recovery e-mail from the passwordChallenge (shown so the user knows recovery exists). */
-private fun JsonObject.passwordEmail(): String? =
-    (this["passwordChallenge"] as? JsonObject)?.get("email")?.jsonPrimitive?.contentOrNullSafe()
-
-/** The server's dotted error code (`error` field), e.g. `login.token`, if this is an error reply. */
-private fun JsonObject.errorCode(): String? = (this["error"] as? JsonPrimitive)?.contentOrNullSafe()
-
-/** True for an error frame's payload: `{error, message, localizedMessage?}`. */
-private fun JsonObject.isErrorReply(): Boolean = errorCode() != null || this["message"] != null || this["localizedMessage"] != null
-
-/** Maps the server's localization-key placeholders to Russian text. */
-private val LOCALIZED_TEXT =
-    mapOf(
-        "welcome.saved.dialog.message" to "Добро пожаловать! Здесь хранятся ваши сохранённые сообщения.",
-    )
-
-private fun localize(text: String): String = LOCALIZED_TEXT[text] ?: text
-
-/** Builds a human-readable message from a server error payload. */
-private fun JsonObject.serverMessage(default: String): String {
-    val localized = this["localizedMessage"]?.jsonPrimitive?.contentOrNullSafe()
-    val error = this["error"]?.jsonPrimitive?.contentOrNullSafe()
-    val message = this["message"]?.jsonPrimitive?.contentOrNullSafe()
-    return localized ?: error ?: message ?: "$default. Ответ сервера: $this"
-}
-
-private fun buildJsonArrayEmpty() = kotlinx.serialization.json.buildJsonArray { }
-
-private fun kotlinx.serialization.json.JsonPrimitive.contentOrNullSafe(): String? =
-    if (this is kotlinx.serialization.json.JsonNull) null else content
-
-private fun kotlinx.serialization.json.JsonPrimitive.longOrNullSafe(): Long? = contentOrNullSafe()?.toLongOrNull()
-
-private fun kotlinx.serialization.json.JsonPrimitive.intOrNullSafe(): Int? = contentOrNullSafe()?.toIntOrNull()
-
-private fun kotlinx.serialization.json.JsonArray?.orEmptyList(): List<kotlinx.serialization.json.JsonElement> = this ?: emptyList()
-
-/** The `names` entry to show: our own name for them (`CUSTOM`) when we gave one, else the first. */
-private fun JsonObject?.nameEntry(): JsonObject? {
-    val entries = (this?.get("names") as? JsonArray).orEmptyList().filterIsInstance<JsonObject>()
-    return entries.firstOrNull { (it["type"] as? JsonPrimitive)?.contentOrNullSafe() == "CUSTOM" } ?: entries.firstOrNull()
-}
-
-// Trimmed: a stray space the server kept would show, split the name differently and change the avatar's colour.
-private fun JsonObject?.nameField(key: String): String? =
-    (nameEntry()?.get(key) as? JsonPrimitive)?.contentOrNullSafe()?.trim()?.ifEmpty { null }
-
-// An entry may carry only `name` (max-cli reads just that): it then stands in for the first name.
-private fun JsonObject?.firstName(): String? = nameField("firstName") ?: nameField("name")
-
-private fun JsonObject?.lastName(): String? = if (nameField("firstName") != null) nameField("lastName") else null
-
-private fun JsonObject.displayName(): String? {
-    val first = firstName()
-    val last = lastName()
-    return listOfNotNull(first, last).joinToString(" ").ifBlank { null }
-}
-
-internal fun JsonObject.toPrivacy(): Privacy {
-    fun who(key: String) =
-        when (val v = this[key]?.jsonPrimitive?.contentOrNullSafe()) {
-            null -> Privacy.ALL
-            "NOBODY" -> Privacy.NOBODY
-            else -> v
-        }
-    return Privacy(
-        searchByPhone = who("SEARCH_BY_PHONE"),
-        incomingCall = who("INCOMING_CALL"),
-        chatsInvite = who("CHATS_INVITE"),
-        hideOnline = this["HIDDEN"]?.jsonPrimitive?.asBoolean() ?: false,
-        showReadMarks = this["SHOW_READ_MARK"]?.jsonPrimitive?.asBoolean() ?: true,
-    )
-}
-
-/** Parses a presence map `{userId: {seen, status?}}`. */
-private fun presenceIn(presence: JsonElement?): Map<Long, Presence> =
-    (presence as? JsonObject)
-        ?.entries
-        ?.mapNotNull { (key, value) -> key.toLongOrNull()?.let { uid -> (value as? JsonObject)?.toPresence(uid) } }
-        ?.associateBy { it.userId } ?: emptyMap()
-
-private fun JsonObject.toPresence(userId: Long) =
-    Presence(
-        userId = userId,
-        online = isOnline(),
-        seen = this["seen"]?.jsonPrimitive?.longOrNullSafe(),
-        status = this["status"]?.jsonPrimitive?.intOrNullSafe(),
-    )
-
-/**
- * A presence object means "online" only when its `status` is 1. The official client's
- * values: 0 offline (only `seen` present), 1 online, 2 "was recently", 3 "was long ago"
- * — 2 and 3 must not light the green dot.
- */
-private fun JsonObject.isOnline(): Boolean = (this["status"]?.jsonPrimitive?.intOrNullSafe() ?: 0) == 1
-
-/** Best available avatar URL from a user/contact/chat object. */
-private fun JsonObject.avatarUrl(): String? =
-    (this["baseRawUrl"] ?: this["baseUrl"] ?: this["baseRawIconUrl"] ?: this["baseIconUrl"])
-        ?.jsonPrimitive
-        ?.contentOrNullSafe()
-
-/** Parses a server user/contact object into [UserInfo]. */
-internal fun parseUser(o: JsonObject): UserInfo? {
-    val id = o["id"]?.jsonPrimitive?.longOrNullSafe() ?: return null
-    return UserInfo(
-        id = id,
-        name = o.displayName() ?: "Пользователь $id",
-        avatarUrl = o.avatarUrl(),
-        firstName = o.firstName(),
-        lastName = o.lastName()?.ifBlank { null },
-        description = o["description"]?.jsonPrimitive?.contentOrNullSafe(),
-        phone = o["phone"]?.jsonPrimitive?.contentOrNullSafe(),
-        gender = o["gender"]?.jsonPrimitive?.contentOrNullSafe(),
-        link = o["link"]?.jsonPrimitive?.contentOrNullSafe(),
-        country = o["country"]?.jsonPrimitive?.contentOrNullSafe(),
-        registrationTime = o["registrationTime"]?.jsonPrimitive?.longOrNullSafe(),
-        blocked = o["status"]?.jsonPrimitive?.contentOrNullSafe() == "BLOCKED",
-        // NOTE: a contact's `options` is a different enum from the profile's second-factor
-        // options (which only the login-time `profile` object carries), so the password
-        // state is not derivable here — it comes from AUTH_2FA_DETAILS instead.
-    )
-}
-
-/** MessagePack booleans decode as `true`/`false`; some servers send 0/1 — accept both. */
-private fun JsonPrimitive.asBoolean(): Boolean? =
-    when (contentOrNullSafe()) {
-        "true", "1" -> true
-        "false", "0" -> false
-        else -> null
-    }

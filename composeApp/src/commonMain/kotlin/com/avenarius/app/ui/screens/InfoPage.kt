@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -33,16 +32,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -58,14 +57,16 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.avenarius.app.model.FileAttach
@@ -76,18 +77,22 @@ import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.AppState
 import com.avenarius.app.ui.AppViewModel
 import com.avenarius.app.ui.MediaKind
+import com.avenarius.app.ui.PlayingVoice
 import com.avenarius.app.ui.components.AppSheet
 import com.avenarius.app.ui.components.CircleIconButton
+import com.avenarius.app.ui.components.ConfirmAlertDialog
 import com.avenarius.app.ui.components.GroupCard
 import com.avenarius.app.ui.components.LinkedText
 import com.avenarius.app.ui.components.QuickAction
 import com.avenarius.app.ui.components.SheetAction
+import com.avenarius.app.ui.components.SheetLoadingSpinner
 import com.avenarius.app.ui.components.avatarColor
 import com.avenarius.app.ui.components.fadingEndScroll
 import com.avenarius.app.ui.components.groupRowDivider
 import com.avenarius.app.ui.components.initials
 import com.avenarius.app.ui.components.openUriSafely
 import com.avenarius.app.ui.formatDate
+import com.avenarius.app.ui.shareText
 import com.avenarius.app.ui.theme.Radius
 import com.avenarius.app.ui.theme.Spacing
 import com.avenarius.app.ui.theme.lightStatusBarIcons
@@ -99,17 +104,13 @@ internal fun ClearHistoryDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Стереть переписку?") },
-        text = { Text("Все сообщения этого чата будут удалены у вас. Сам чат останется в списке.") },
-        confirmButton = {
-            TextButton(onClick = {
-                onDismiss()
-                onConfirm()
-            }) { Text("Стереть", color = MaterialTheme.colorScheme.error) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    ConfirmAlertDialog(
+        onDismiss = onDismiss,
+        title = "Стереть переписку?",
+        text = "Все сообщения этого чата будут удалены у вас. Сам чат останется в списке.",
+        confirmLabel = "Стереть",
+        onConfirm = onConfirm,
+        danger = true,
     )
 }
 
@@ -120,6 +121,22 @@ internal class InfoAction(
     val danger: Boolean = false,
     val onClick: () -> Unit,
 )
+
+/** Shared "Скопировать ссылку" + "Поделиться ссылкой" overflow entries for user/group info pages. */
+@Composable
+internal fun linkInfoActions(
+    link: String?,
+    onCopy: (String) -> Unit,
+    onShare: (String) -> Unit = ::shareText,
+): List<InfoAction> =
+    if (link == null) {
+        emptyList()
+    } else {
+        listOf(
+            InfoAction(AppIcons.Copy, "Скопировать ссылку") { onCopy(link) },
+            InfoAction(AppIcons.Share, "Поделиться ссылкой") { onShare(link) },
+        )
+    }
 
 /** A fact in the info card: [value] on top, its [label] under it; tapping copies it. [rich] text has tappable links. */
 internal class InfoFact(
@@ -208,17 +225,42 @@ internal fun InfoPage(
     }
     val openMenu = { menuOpen = true }.takeIf { menu.isNotEmpty() }
     val tiles = if (moreTile && openMenu != null) actions + InfoAction(AppIcons.More, "Ещё", onClick = openMenu) else actions
+    val mediaRows =
+        remember(kind, media?.items) {
+            if (kind == MediaKind.MEDIA) {
+                media
+                    ?.items
+                    .orEmpty()
+                    .flatMap { m -> m.media.map { m to it } }
+                    .chunked(3)
+            } else {
+                emptyList()
+            }
+        }
+    val fileRows =
+        remember(kind, media?.items) {
+            if (kind == MediaKind.FILES) {
+                media
+                    ?.items
+                    .orEmpty()
+                    .flatMap { m -> m.files.map { m to it } }
+            } else {
+                emptyList()
+            }
+        }
+    val downloadingFilesState = vm.downloadingFiles.collectAsState()
+    val playingVoiceState = vm.playingVoice.collectAsState()
     Box(Modifier.fillMaxSize()) {
         androidx.compose.foundation.lazy.LazyColumn(
             Modifier.fillMaxSize().background(cs.background),
             state = listState,
             contentPadding = PaddingValues(bottom = Spacing.xl + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()),
         ) {
-            item(key = "hero") {
+            item(key = "hero", contentType = "hero") {
                 InfoHero(title, avatarUrl, official, status, online, onBack, openMenu, vm::openImage, tiles)
             }
-            item(key = "facts") { FactsCard(facts, vm::openLink) }
-            stickyHeader(key = "tabs") {
+            item(key = "facts", contentType = "facts") { FactsCard(facts, vm::openLink) }
+            stickyHeader(key = "tabs", contentType = "tabs") {
                 Column(Modifier.fillMaxWidth().background(cs.background)) {
                     if (stuck) CompactBar(title, onBack)
                     TabPills(labels, tab) { tab = it }
@@ -226,11 +268,12 @@ internal fun InfoPage(
             }
             when {
                 kind == null -> extraTab?.content?.invoke(this)
-                media == null || (media.loading && media.items.isEmpty()) -> item(key = "loading") { TabSpinner() }
-                media.items.isEmpty() -> item(key = "empty") { TabEmpty() }
+                media == null || (media.loading && media.items.isEmpty()) ->
+                    item(key = "loading", contentType = "spinner") { TabSpinner() }
+                media.items.isEmpty() -> item(key = "empty", contentType = "empty") { TabEmpty() }
                 else -> {
-                    mediaTab(kind, media.items, state, vm)
-                    if (media.loading) item(key = "more") { TabSpinner() }
+                    mediaTab(kind, media.items, mediaRows, fileRows, state, vm, downloadingFilesState, playingVoiceState)
+                    if (media.loading) item(key = "more", contentType = "spinner") { TabSpinner() }
                 }
             }
         }
@@ -428,38 +471,78 @@ private fun TabPills(
     selected: Int,
     onSelect: (Int) -> Unit,
 ) {
+    if (labels.isEmpty()) return
     val cs = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.titleSmall
-    val measurer = rememberTextMeasurer()
     val scroll = rememberScrollState()
-    BoxWithConstraints(Modifier.padding(horizontal = Spacing.l, vertical = Spacing.s).fillMaxWidth()) {
-        // Equal pills when every label fits its share of the row (xs row inset, s pill padding a side);
-        // otherwise the row scrolls, its end faded.
-        val widest = remember(labels, style) { labels.maxOf { measurer.measure(it, style, maxLines = 1).size.width } }
-        val equal = with(LocalDensity.current) { (widest.toDp() + Spacing.s * 2) * labels.size <= maxWidth - Spacing.xs * 2 }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .clip(CircleShape)
-                .background(cs.surfaceContainer)
-                .then(if (equal) Modifier else Modifier.fadingEndScroll(scroll))
-                .padding(Spacing.xs),
-        ) {
+    val viewportWidthHolder = remember { IntArray(1) }
+    Layout(
+        content = {
             labels.forEachIndexed { i, label ->
                 val on = i == selected
-                Text(
-                    label,
-                    style = style,
-                    color = if (on) cs.primary else cs.onSurfaceVariant,
-                    maxLines = 1,
-                    textAlign = TextAlign.Center,
+                Box(
                     modifier =
-                        (if (equal) Modifier.weight(1f) else Modifier)
+                        Modifier
                             .clip(CircleShape)
                             .background(if (on) cs.surfaceContainerHighest else Color.Transparent)
                             .clickable { onSelect(i) }
-                            .padding(horizontal = if (equal) Spacing.s else Spacing.l, vertical = Spacing.s),
-                )
+                            .padding(vertical = Spacing.s),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        style = style,
+                        color = if (on) cs.primary else cs.onSurfaceVariant,
+                        maxLines = 1,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+        },
+        modifier =
+            Modifier
+                .padding(horizontal = Spacing.l, vertical = Spacing.s)
+                .fillMaxWidth()
+                .clip(CircleShape)
+                .background(cs.surfaceContainer)
+                .layout { measurable, constraints ->
+                    viewportWidthHolder[0] = constraints.maxWidth
+                    val placeable = measurable.measure(constraints)
+                    layout(placeable.width, placeable.height) {
+                        placeable.placeRelative(0, 0)
+                    }
+                }.fadingEndScroll(scroll)
+                .padding(Spacing.xs),
+    ) { measurables, constraints ->
+        val insetPx = Spacing.xs.roundToPx() * 2
+        val equalPadPx = Spacing.s.roundToPx() * 2
+        val scrollPadPx = Spacing.l.roundToPx() * 2
+        val availableWidth = (viewportWidthHolder[0] - insetPx).coerceAtLeast(0)
+        val loose = Constraints(maxHeight = constraints.maxHeight)
+        val rawWidths = IntArray(measurables.size) { idx -> measurables[idx].maxIntrinsicWidth(Constraints.Infinity) }
+        val widest = rawWidths.maxOrNull() ?: 0
+        val equal = availableWidth > 0 && (widest + equalPadPx) * measurables.size <= availableWidth
+        val placeables =
+            if (equal) {
+                val base = availableWidth / measurables.size
+                val remainder = availableWidth % measurables.size
+                measurables.mapIndexed { idx, m ->
+                    val w = base + if (idx < remainder) 1 else 0
+                    m.measure(Constraints.fixedWidth(w).copy(maxHeight = constraints.maxHeight))
+                }
+            } else {
+                measurables.mapIndexed { idx, m ->
+                    val w = rawWidths[idx] + scrollPadPx
+                    m.measure(loose.copy(minWidth = w, maxWidth = w))
+                }
+            }
+        val totalWidth = if (equal) availableWidth else placeables.sumOf { it.width }
+        val totalHeight = placeables.maxOfOrNull { it.height } ?: 0
+        layout(totalWidth, totalHeight) {
+            var x = 0
+            for (p in placeables) {
+                p.placeRelative(x, (totalHeight - p.height) / 2)
+                x += p.width
             }
         }
     }
@@ -467,9 +550,7 @@ private fun TabPills(
 
 @Composable
 private fun TabSpinner() {
-    Box(Modifier.fillMaxWidth().padding(Spacing.xl), contentAlignment = Alignment.Center) {
-        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
-    }
+    SheetLoadingSpinner()
 }
 
 @Composable
@@ -487,13 +568,20 @@ private fun TabEmpty() {
 private fun LazyListScope.mediaTab(
     kind: MediaKind,
     messages: List<Message>,
+    mediaRows: List<List<Pair<Message, MediaAttach>>>,
+    fileRows: List<Pair<Message, FileAttach>>,
     state: AppState,
     vm: AppViewModel,
+    downloadingFilesState: State<Map<Long, Float>>,
+    playingVoiceState: State<PlayingVoice?>,
 ) {
     when (kind) {
         MediaKind.MEDIA -> {
-            val tiles = messages.flatMap { m -> m.media.map { m to it } }
-            items(tiles.chunked(3), key = { row -> "m" + row.first().first.id + row.first().second.url }) { row ->
+            items(
+                mediaRows,
+                key = { row -> "m" + row.first().first.id + row.first().second.url },
+                contentType = { "media-row" },
+            ) { row ->
                 Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     row.forEach { (m, a) -> MediaTile(a, Modifier.weight(1f)) { vm.openMedia(a, m.id) } }
                     repeat(3 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -501,24 +589,34 @@ private fun LazyListScope.mediaTab(
             }
         }
         MediaKind.FILES ->
-            items(messages.flatMap { m -> m.files.map { m to it } }, key = { (m, f) -> "f${m.id}:${f.fileId}" }) { (m, f) ->
+            items(
+                fileRows,
+                key = { (m, f) -> "f${m.id}:${f.fileId}" },
+                contentType = { "file-row" },
+            ) { (m, f) ->
+                val progress by remember(f.fileId, downloadingFilesState) {
+                    derivedStateOf { downloadingFilesState.value[f.fileId] }
+                }
                 FileTabRow(
                     f,
                     m.time,
                     downloaded = f.fileId in state.downloadedFiles,
-                    progress = state.downloadingFiles[f.fileId],
+                    progress = progress,
                 ) { vm.openOrDownloadFile(m, f) }
             }
-        MediaKind.LINKS -> items(messages, key = { "l${it.id}" }) { m -> LinkTabRow(m, vm::openLink) }
+        MediaKind.LINKS -> items(messages, key = { "l${it.id}" }, contentType = { "link-row" }) { m -> LinkTabRow(m, vm::openLink) }
         MediaKind.VOICE ->
-            items(messages, key = { "v${it.id}" }) { m ->
+            items(messages, key = { "v${it.id}" }, contentType = { "voice-row" }) { m ->
                 val sender =
                     if (m.senderId == state.account?.userId) {
                         "Вы"
                     } else {
                         state.contacts[m.senderId] ?: state.groupMembers[m.senderId]?.name ?: "Собеседник"
                     }
-                VoiceTabRow(m, sender, playing = state.playingVoice?.let { it.messageId == m.id && !it.paused } == true) {
+                val playing by remember(m.id, playingVoiceState) {
+                    derivedStateOf { playingVoiceState.value?.let { it.messageId == m.id && !it.paused } == true }
+                }
+                VoiceTabRow(m, sender, playing = playing) {
                     vm.toggleVoice(m)
                 }
             }

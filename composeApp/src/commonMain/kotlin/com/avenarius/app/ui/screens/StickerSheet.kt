@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -38,6 +37,7 @@ import com.avenarius.app.model.Sticker
 import com.avenarius.app.model.StickerShelf
 import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.components.AppSheet
+import com.avenarius.app.ui.components.SheetLoadingSpinner
 import com.avenarius.app.ui.components.initials
 import com.avenarius.app.ui.theme.Radius
 import com.avenarius.app.ui.theme.Spacing
@@ -76,10 +76,7 @@ internal fun StickerSheet(
     AppSheet(onDismiss) {
         Column(Modifier.padding(bottom = Spacing.m)) {
             when {
-                shelf == null ->
-                    Box(Modifier.fillMaxWidth().height(200.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                    }
+                shelf == null -> SheetLoadingSpinner(Modifier.height(200.dp))
                 shelf.sets.isEmpty() && shelf.recent.isEmpty() ->
                     Text(
                         "У вас пока нет стикеров. Добавить наборы можно в официальном приложении.",
@@ -94,7 +91,7 @@ internal fun StickerSheet(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
                         if (shelf.recent.isNotEmpty()) {
-                            item(key = "recent") {
+                            item(key = "recent", contentType = "recent") {
                                 SetTab(current == RECENT, "Недавние", { selected = RECENT }) {
                                     Icon(
                                         AppIcons.Clock,
@@ -105,7 +102,7 @@ internal fun StickerSheet(
                                 }
                             }
                         }
-                        items(shelf.sets, key = { it.id }) { set ->
+                        items(shelf.sets, key = { it.id }, contentType = { "set-tab" }) { set ->
                             SetTab(current == set.id, set.name, { selected = set.id }) {
                                 if (set.iconUrl != null) {
                                     AsyncImage(model = set.iconUrl, contentDescription = null, modifier = Modifier.size(32.dp))
@@ -125,7 +122,7 @@ internal fun StickerSheet(
                         horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                         verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                     ) {
-                        items(ids, key = { it }) { id ->
+                        items(ids, key = { it }, contentType = { "sticker" }) { id ->
                             val sticker = stickers[id]
                             Box(
                                 Modifier

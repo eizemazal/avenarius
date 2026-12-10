@@ -42,7 +42,7 @@ internal class DemoFixtures(
 ) {
     // --- people -------------------------------------------------------------
 
-    val me = Account(userId = ME, firstName = "Демо", lastName = "Пользователь")
+    val me = Account(userId = ME, firstName = "Демо", lastName = "Пользователь", link = "https://max.ru/u/demo")
 
     val meInfo =
         UserInfo(
@@ -52,6 +52,7 @@ internal class DemoFixtures(
             lastName = "Пользователь",
             description = "Демонстрационный профиль Авенариуса. Все люди и чаты здесь вымышлены.",
             phone = "79990000000",
+            link = "https://max.ru/u/demo",
         )
 
     val users =

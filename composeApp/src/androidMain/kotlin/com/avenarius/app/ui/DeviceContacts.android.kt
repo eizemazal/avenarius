@@ -74,7 +74,7 @@ private fun queryContacts(context: Context): List<DeviceContact> {
                     val name = cursor.getString(nameIdx)?.trim().orEmpty()
                     val rawPhone = cursor.getString(numIdx)?.trim().orEmpty()
                     if (name.isBlank() || rawPhone.isBlank()) continue
-                    val normalized = "+" + rawPhone.filter { it.isDigit() }
+                    val normalized = normalizeContactPhone(rawPhone)
                     if (normalized.length < 7) continue
                     out.putIfAbsent("$name|$normalized", DeviceContact(name, normalized))
                 }

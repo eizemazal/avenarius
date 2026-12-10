@@ -1,0 +1,35 @@
+# Baseline Profile rules for Avenarius startup and hot Compose scrolling paths.
+# Compiled into assets/dexopt/baseline.prof on release builds and installed by
+# ART / androidx.profileinstaller for AOT compilation without runtime JIT warmup.
+
+# Startup & application bootstrap
+HSPLcom/avenarius/app/AvenariusApp;->**(**)**
+Lcom/avenarius/app/AvenariusApp;
+HSPLcom/avenarius/app/MainActivity**->**(**)**
+Lcom/avenarius/app/MainActivity;
+HSPLcom/avenarius/app/Session**->**(**)**
+Lcom/avenarius/app/Session;
+
+# Root Compose tree, ViewModel, and state models
+HSPLcom/avenarius/app/ui/AppKt**->**(**)**
+Lcom/avenarius/app/ui/AppKt;
+HSPLcom/avenarius/app/ui/AppViewModel**->**(**)**
+Lcom/avenarius/app/ui/AppViewModel;
+HSPLcom/avenarius/app/ui/AppState**->**(**)**
+Lcom/avenarius/app/ui/AppState;
+HSPLcom/avenarius/app/ui/theme/**->**(**)**
+
+# Hot scrolling feeds (chat list & conversation messages) and shared row components
+HSPLcom/avenarius/app/ui/screens/MainScreenKt**->**(**)**
+Lcom/avenarius/app/ui/screens/MainScreenKt;
+HSPLcom/avenarius/app/ui/screens/ChatScreenKt**->**(**)**
+Lcom/avenarius/app/ui/screens/ChatScreenKt;
+HSPLcom/avenarius/app/ui/screens/ChatMessageItemsKt**->**(**)**
+Lcom/avenarius/app/ui/screens/ChatMessageItemsKt;
+HSPLcom/avenarius/app/ui/components/CommonUiKt**->**(**)**
+Lcom/avenarius/app/ui/components/CommonUiKt;
+
+# Local cache hydration on cold start
+HSPLcom/avenarius/app/data/AppCache**->**(**)**
+HSPLcom/avenarius/app/data/MessageCache**->**(**)**
+HSPLcom/avenarius/app/model/**->**(**)**

@@ -1,6 +1,8 @@
 package com.avenarius.app.model
 
 import io.ktor.utils.io.ByteReadChannel
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
 /** What kind of attachment a [PickedMedia] is (drives upload + preview). */
 enum class PickedKind { PHOTO, VIDEO, FILE }
@@ -44,6 +46,10 @@ class PickedMedia(
     val fileName: String,
     val kind: PickedKind,
 ) {
+    /** Stable Bundle-saveable key for lazy attachment lists across insertions/removals. */
+    @OptIn(ExperimentalUuidApi::class)
+    val key: String = Uuid.random().toString()
+
     /** Size in bytes, or -1 when unknown. */
     val size: Long get() = content.size
 }
