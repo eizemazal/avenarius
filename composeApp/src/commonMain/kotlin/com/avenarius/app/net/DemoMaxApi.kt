@@ -155,6 +155,10 @@ class DemoMaxApi(
             reactionsMenu = f.reactionsMenu,
             pinLimit = 5,
             pollsInDialogs = true,
+            peers =
+                users.values
+                    .filter { it.id != ME && it.id !in contactIds }
+                    .associate { it.id to it.copy(blocked = it.id in blocked, notContact = true) },
         )
 
     override suspend fun reportHostReachability() = Unit
@@ -641,7 +645,12 @@ class DemoMaxApi(
     }
 
     override suspend fun fetchUser(userId: Long): UserInfo? =
-        if (userId == ME) meInfo else users[userId]?.copy(blocked = userId in blocked) ?: UserInfo(userId, "Пользователь")
+        if (userId == ME) {
+            meInfo
+        } else {
+            users[userId]?.copy(blocked = userId in blocked, notContact = userId !in contactIds)
+                ?: UserInfo(userId, "Пользователь", notContact = userId !in contactIds)
+        }
 
     override suspend fun fetchContactName(userId: Long): String? = users[userId]?.name
 
@@ -652,6 +661,20 @@ class DemoMaxApi(
         firstName: String,
     ) {
         contactIds += userId
+    }
+
+    override suspend fun addContact(
+        userId: Long,
+        firstName: String,
+        lastName: String?,
+    ): UserInfo {
+        contactIds += userId
+        val fullName = listOfNotNull(firstName, lastName?.takeIf { it.isNotBlank() }).joinToString(" ")
+        val updated =
+            (users[userId] ?: UserInfo(id = userId, name = fullName))
+                .copy(name = fullName, firstName = firstName, lastName = lastName)
+        users[userId] = updated
+        return updated
     }
 
     override suspend fun renameContact(

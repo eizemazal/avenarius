@@ -1,8 +1,6 @@
 package com.avenarius.app.data
 
 import com.avenarius.app.model.Message
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
 /**
  * Recent messages per chat, so opening a conversation shows it immediately instead
@@ -15,22 +13,8 @@ import kotlinx.serialization.json.Json
 class MessageCache(
     private val storage: AppStorage,
 ) {
-    private val json =
-        Json {
-            ignoreUnknownKeys = true
-            encodeDefaults = false
-        }
-
     /** Cached messages for [chatId], oldest first, or empty if there are none. */
-    fun load(chatId: Long): List<Message> {
-        val raw = storage.readBlob(blobName(chatId)) ?: return emptyList()
-        return runCatching { json.decodeFromString<List<Message>>(raw) }
-            .getOrElse {
-                // Unreadable (corrupt, or written by an incompatible build) — drop it.
-                storage.deleteBlob(blobName(chatId))
-                emptyList()
-            }
-    }
+    fun load(chatId: Long): List<Message> = storage.readJsonBlobOrDelete<List<Message>>(blobName(chatId)).orEmpty()
 
     /**
      * Stores the tail of [messages] for [chatId]. Messages that never reached the
@@ -45,16 +29,17 @@ class MessageCache(
             storage.deleteBlob(blobName(chatId))
             return
         }
-        runCatching { storage.writeBlob(blobName(chatId), json.encodeToString(keep)) }
+        storage.writeJsonBlob(blobName(chatId), keep)
     }
 
-    fun clear() = storage.deleteAllBlobs()
+    fun clear() = storage.deleteBlobs(BLOB_PREFIX)
 
-    fun sizeBytes(): Long = storage.blobsSizeBytes()
+    fun sizeBytes(): Long = storage.blobsSizeBytes(BLOB_PREFIX)
 
-    private fun blobName(chatId: Long) = "messages_$chatId"
+    private fun blobName(chatId: Long) = "$BLOB_PREFIX$chatId"
 
     private companion object {
+        const val BLOB_PREFIX = "messages_"
         const val MAX_PER_CHAT = 60
     }
 }

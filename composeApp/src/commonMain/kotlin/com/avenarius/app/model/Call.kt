@@ -108,8 +108,14 @@ data class CallState(
     val peerName: String? = null,
     val peerAvatarUrl: String? = null,
     val media: CallMediaState = CallMediaState(),
+    /** True while an outgoing call has reached signaling and is ringing on the peer's side. */
+    val ringingPeer: Boolean = false,
+    /** Detailed human-readable stage text shown beneath the primary call status. */
+    val progressText: String? = null,
     /** Wall-clock ms when the call became [CallStatus.ACTIVE], for the duration timer. */
     val connectedAtMs: Long? = null,
     /** A short reason shown when the call ends (e.g. "No network", "Declined"). */
     val endReason: String? = null,
+    val isGroup: Boolean = false,
+    val inviteUrl: String? = null,
 )

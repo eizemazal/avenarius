@@ -15,10 +15,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,8 +30,8 @@ import com.avenarius.app.model.Chat
 import com.avenarius.app.model.UserInfo
 import com.avenarius.app.model.isSavedMessages
 import com.avenarius.app.ui.AppIcons
-import com.avenarius.app.ui.components.Avatar
 import com.avenarius.app.ui.components.CircleIconButton
+import com.avenarius.app.ui.components.ConfirmAlertDialog
 import com.avenarius.app.ui.components.PillTextField
 import com.avenarius.app.ui.components.clickableRow
 import com.avenarius.app.ui.plural
@@ -52,31 +50,27 @@ internal fun SharePickScreen(
     // Confirm the destination by name before actually sending.
     var confirmTarget by remember { mutableStateOf<Chat?>(null) }
     confirmTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { confirmTarget = null },
-            title = { Text("Отправить?") },
-            text = {
-                Text(
-                    if (count > 1) {
-                        "Отправить $count ${plural(count, "вложение", "вложения", "вложений")} в «${target.title}»?"
-                    } else {
-                        "Отправить в «${target.title}»?"
-                    },
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmTarget = null
-                    onPick(target)
-                }) { Text("Отправить") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmTarget = null }) { Text("Отмена") }
-            },
+        ConfirmAlertDialog(
+            onDismiss = { confirmTarget = null },
+            title = "Отправить?",
+            text =
+                if (count > 1) {
+                    "Отправить $count ${plural(count, "вложение", "вложения", "вложений")} в «${target.title}»?"
+                } else {
+                    "Отправить в «${target.title}»?"
+                },
+            confirmLabel = "Отправить",
+            onConfirm = { onPick(target) },
+            confirmColor = MaterialTheme.colorScheme.primary,
         )
     }
     var query by remember { mutableStateOf("") }
-    val shown = remember(chats, query) { chats.filter { it.title.contains(query.trim(), ignoreCase = true) } }
+    val shown =
+        remember(chats, query) {
+            val q = query.trim()
+            if (q.isEmpty()) chats else chats.filter { it.title.contains(q, ignoreCase = true) }
+        }
+    val contactAvatars = remember(contacts) { contacts.associate { it.id to it.avatarUrl } }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = Spacing.m, vertical = Spacing.s), verticalAlignment = Alignment.CenterVertically) {
             CircleIconButton(AppIcons.Close, "Отмена", onCancel, size = 48.dp, container = MaterialTheme.colorScheme.surfaceContainer)
@@ -98,14 +92,8 @@ internal fun SharePickScreen(
                         Spacing.l + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                 ),
         ) {
-            items(shown, key = { it.id }) { chat ->
-                val otherId = if (chat.isDialog) chat.id xor myId else null
-                val avatarUrl =
-                    if (chat.isDialog) {
-                        otherId?.let { id -> contacts.firstOrNull { it.id == id }?.avatarUrl }
-                    } else {
-                        chat.avatarUrl
-                    }
+            items(shown, key = { it.id }, contentType = { "chat" }) { chat ->
+                val avatarUrl = chatAvatar(chat, myId, contactAvatar = contactAvatars::get)
                 Row(
                     Modifier
                         .fillMaxWidth()
@@ -113,13 +101,14 @@ internal fun SharePickScreen(
                         .padding(horizontal = Spacing.l, vertical = Spacing.s),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (chat.isSavedMessages) SavedMessagesAvatar(48.dp) else Avatar(chat.title, avatarUrl, 48.dp)
+                    ChatAvatar(chat.isSavedMessages, chat.title, avatarUrl, 48.dp)
                     Spacer(Modifier.width(Spacing.m))
                     Column(Modifier.weight(1f)) {
                         Text(chat.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-                        chat.lastMessageText?.let {
+                        chat.lastMessageText?.let { raw ->
+                            val preview = remember(raw) { raw.replace('\n', ' ') }
                             Text(
-                                it.replace('\n', ' '),
+                                preview,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodyMedium,

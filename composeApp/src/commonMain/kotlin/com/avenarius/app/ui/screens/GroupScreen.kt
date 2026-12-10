@@ -8,10 +8,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -38,10 +36,12 @@ import com.avenarius.app.ui.AppState
 import com.avenarius.app.ui.AppViewModel
 import com.avenarius.app.ui.components.Avatar
 import com.avenarius.app.ui.components.CenteredSpinner
-import com.avenarius.app.ui.components.PillTextField
+import com.avenarius.app.ui.components.ConfirmAlertDialog
+import com.avenarius.app.ui.components.DistrictBadge
 import com.avenarius.app.ui.components.clickableRow
 import com.avenarius.app.ui.plural
 import com.avenarius.app.ui.rememberDeviceContacts
+import com.avenarius.app.ui.resolveKnownUserDistricts
 import com.avenarius.app.ui.shareText
 import com.avenarius.app.ui.theme.Spacing
 
@@ -73,10 +73,21 @@ internal fun GroupScreen(
             onRevokeLink = { vm.revokeChatLink(group) },
         ) { editing = false }
     }
-    val amManager = myId == group.ownerId || myId in group.adminIds
+    val adminIdSet = remember(group.adminIds) { group.adminIds.toSet() }
+    val amManager = myId == group.ownerId || myId in adminIdSet
+    val userDistricts =
+        remember(state.spreadsheet, state.contactsList, state.groupMembers, state.groupMemberList, myId) {
+            state.resolveKnownUserDistricts()
+        }
     if (showAddDialog) {
+        val addableContacts =
+            remember(state.contactsList, group.memberIds, myId) {
+                val existingMembers = group.memberIds.toSet()
+                state.contactsList.filter { it.id !in existingMembers && it.id != myId }
+            }
         AddMembersDialog(
-            contacts = state.contactsList.filter { it.id !in group.memberIds && it.id != myId },
+            contacts = addableContacts,
+            userDistricts = userDistricts,
             onDismiss = { showAddDialog = false },
             onConfirm = { ids, phones ->
                 showAddDialog = false
@@ -85,30 +96,26 @@ internal fun GroupScreen(
         )
     }
     if (confirmLeave) {
-        AlertDialog(
-            onDismissRequest = { confirmLeave = false },
-            title = { Text(if (group.isChannel) "Отписаться от канала?" else "Выйти из группы?") },
-            text = { Text("«${group.title}» пропадёт из списка чатов.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmLeave = false
-                    vm.leaveGroup(group)
-                }) { Text(if (group.isChannel) "Отписаться" else "Выйти", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmLeave = false }) { Text("Отмена") } },
+        ConfirmAlertDialog(
+            onDismiss = { confirmLeave = false },
+            title = if (group.isChannel) "Отписаться от канала?" else "Выйти из группы?",
+            text = "«${group.title}» пропадёт из списка чатов.",
+            confirmLabel = if (group.isChannel) "Отписаться" else "Выйти",
+            onConfirm = { vm.leaveGroup(group) },
+            danger = true,
         )
     }
     val link = group.link
     val menu =
         listOfNotNull(
             InfoAction(AppIcons.Edit, "Изменить") { editing = true }.takeIf { amManager },
-            link?.let {
-                InfoAction(AppIcons.Copy, "Скопировать ссылку") {
+            *linkInfoActions(
+                link = link,
+                onCopy = {
                     clipboard.setText(AnnotatedString(it))
                     vm.showNotice("Ссылка скопирована")
-                }
-            },
-            link?.let { InfoAction(AppIcons.Share, "Поделиться ссылкой") { shareText(it) } },
+                },
+            ).toTypedArray(),
             InfoAction(AppIcons.Clean, "Стереть переписку", danger = true) { confirmClear = true }.takeIf { !group.isChannel },
             InfoAction(AppIcons.Logout, if (group.isChannel) "Отписаться" else "Выйти из группы", danger = true) { confirmLeave = true },
         )
@@ -144,12 +151,14 @@ internal fun GroupScreen(
                 if (state.groupMembersLoading && state.groupMemberList.isEmpty()) {
                     item(
                         key = "members-loading",
+                        contentType = "spinner",
                     ) { Box(Modifier.fillMaxWidth().padding(Spacing.xl), contentAlignment = Alignment.Center) { CenteredSpinner() } }
                 }
-                items(state.groupMemberList, key = { "u${it.id}" }) { member ->
+                items(state.groupMemberList, key = { "u${it.id}" }, contentType = { "member" }) { member ->
                     // Managers can act on others (not the owner, not themselves).
                     MemberRow(
                         member = member,
+                        district = userDistricts[member.id],
                         role = roleLabel(member.id, group),
                         isAdmin = member.id in group.adminIds,
                         online = member.id in state.onlineUsers,
@@ -166,6 +175,7 @@ internal fun GroupScreen(
 @Composable
 private fun MemberRow(
     member: UserInfo,
+    district: String?,
     role: String?,
     isAdmin: Boolean,
     online: Boolean,
@@ -179,17 +189,13 @@ private fun MemberRow(
     var confirmRemove by remember { mutableStateOf(false) }
 
     if (confirmRemove) {
-        AlertDialog(
-            onDismissRequest = { confirmRemove = false },
-            title = { Text("Исключить участника?") },
-            text = { Text("${member.name} будет удалён(а) из группы.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmRemove = false
-                    onRemove()
-                }) { Text("Исключить", color = cs.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmRemove = false }) { Text("Отмена") } },
+        ConfirmAlertDialog(
+            onDismiss = { confirmRemove = false },
+            title = "Исключить участника?",
+            text = "${member.name} будет удалён(а) из группы.",
+            confirmLabel = "Исключить",
+            onConfirm = onRemove,
+            danger = true,
         )
     }
 
@@ -203,13 +209,18 @@ private fun MemberRow(
         ) {
             Avatar(member.name, member.avatarUrl, 44.dp, online = online)
             Spacer(Modifier.width(Spacing.m))
-            Text(
-                member.name,
-                style = MaterialTheme.typography.bodyLarge,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Column(Modifier.weight(1f)) {
+                Text(
+                    member.name,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (district != null) {
+                    Spacer(Modifier.height(Spacing.xs))
+                    DistrictBadge(district)
+                }
+            }
             if (role != null) {
                 Spacer(Modifier.width(Spacing.s))
                 Text(
@@ -252,6 +263,7 @@ private fun MemberRow(
 @Composable
 private fun AddMembersDialog(
     contacts: List<UserInfo>,
+    userDistricts: Map<Long, String>,
     onDismiss: () -> Unit,
     onConfirm: (userIds: List<Long>, phones: List<String>) -> Unit,
 ) {
@@ -260,37 +272,25 @@ private fun AddMembersDialog(
     val device = rememberDeviceContacts()
     var selectedIds by remember { mutableStateOf(setOf<Long>()) }
     var selectedPhones by remember { mutableStateOf(setOf<String>()) }
-    var filter by remember { mutableStateOf("") }
-
-    val serverNames = remember(contacts) { contacts.map { it.name.lowercase() }.toSet() }
-    val book = remember(device, serverNames) { device.filter { it.name.lowercase() !in serverNames }.distinctBy { it.phone } }
-    val q = filter.trim()
-    val shownServer = contacts.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) }
-    val shownBook = book.filter { q.isBlank() || it.name.contains(q, ignoreCase = true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Добавить участников") },
         text = {
             Column {
-                PillTextField(filter, { filter = it }, "Поиск по имени", Modifier.fillMaxWidth())
-                Spacer(Modifier.height(Spacing.s))
-                if (shownServer.isEmpty() && shownBook.isEmpty()) {
-                    Text("Ничего не найдено", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(Spacing.s))
-                } else {
-                    LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 320.dp)) {
-                        items(shownServer, key = { "u${it.id}" }) { c ->
-                            PickPersonRow(c.name, c.avatarUrl, null, c.id in selectedIds) { on ->
-                                selectedIds = if (on) selectedIds + c.id else selectedIds - c.id
-                            }
-                        }
-                        items(shownBook, key = { "p${it.phone}" }) { c ->
-                            PickPersonRow(c.name, null, c.phone, c.phone in selectedPhones) { on ->
-                                selectedPhones = if (on) selectedPhones + c.phone else selectedPhones - c.phone
-                            }
-                        }
-                    }
-                }
+                MemberPickerList(
+                    contacts = contacts,
+                    deviceContacts = device,
+                    selectedIds = selectedIds,
+                    selectedPhones = selectedPhones,
+                    searchPlaceholder = "Поиск по имени",
+                    maxListHeight = 320.dp,
+                    onToggleId = { id, on -> selectedIds = if (on) selectedIds + id else selectedIds - id },
+                    onTogglePhone = { p, on -> selectedPhones = if (on) selectedPhones + p else selectedPhones - p },
+                    modifier = Modifier.weight(1f, fill = false).padding(top = Spacing.s),
+                    showEmptyText = true,
+                    userDistricts = userDistricts,
+                )
             }
         },
         confirmButton = {

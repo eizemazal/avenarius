@@ -1,21 +1,17 @@
 package com.avenarius.app
 
-import com.avenarius.app.data.AppStorage
-import com.avenarius.app.data.blobFilesSize
-import com.avenarius.app.data.deleteAllBlobFiles
-import com.avenarius.app.data.deleteBlobFile
-import com.avenarius.app.data.readBlobFile
-import com.avenarius.app.data.writeBlobFile
+import com.avenarius.app.data.FileBackedAppStorage
 import java.io.File
 import java.util.Properties
 
 /**
- * [AppStorage] backed by a plain properties file under the user's home dir.
+ * [com.avenarius.app.data.AppStorage] backed by a plain properties file under the user's home dir.
  * This is the desktop counterpart of AndroidStorage.
  */
-class DesktopStorage : AppStorage {
-    private val file = File(System.getProperty("user.home"), ".avenarius/prefs.properties")
-    private val blobDir = File(System.getProperty("user.home"), ".avenarius/blobs")
+class DesktopStorage(
+    baseDir: File = File(System.getProperty("user.home"), ".avenarius"),
+) : FileBackedAppStorage(blobDir = File(baseDir, "blobs")) {
+    private val file = File(baseDir, "prefs.properties")
     private val props = Properties()
 
     init {
@@ -32,17 +28,4 @@ class DesktopStorage : AppStorage {
         file.parentFile?.mkdirs()
         file.outputStream().use { props.store(it, "Avenarius") }
     }
-
-    override fun readBlob(name: String): String? = readBlobFile(blobDir, name)
-
-    override fun writeBlob(
-        name: String,
-        value: String,
-    ) = writeBlobFile(blobDir, name, value)
-
-    override fun deleteBlob(name: String) = deleteBlobFile(blobDir, name)
-
-    override fun deleteAllBlobs() = deleteAllBlobFiles(blobDir)
-
-    override fun blobsSizeBytes(): Long = blobFilesSize(blobDir)
 }

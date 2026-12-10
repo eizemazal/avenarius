@@ -27,11 +27,21 @@ sealed interface MaxLink {
         val url: String,
     ) : MaxLink
 
-    /** A call invite — `https://max.ru/joincall/<id>`. Calls aren't implemented yet. */
+    /** A conference invite — `https://max.ru/joincall/<id>`. */
     data class JoinCall(
         val id: String,
-    ) : MaxLink
+    ) : MaxLink {
+        val url: String get() = "https://max.ru/joincall/$id"
+    }
 }
+
+internal fun parseGroupCallInvite(raw: String): MaxLink.JoinCall? {
+    val value = raw.trim()
+    val id = (parseMaxLink(value) as? MaxLink.JoinCall)?.id ?: value.removePrefix("/").removePrefix("joincall/")
+    return id.takeIf(GROUP_CALL_TOKEN::matches)?.let { MaxLink.JoinCall(it) }
+}
+
+private val GROUP_CALL_TOKEN = Regex("[a-zA-Z0-9_-]+")
 
 /**
  * Recognises a Max link, or returns null for anything else (which belongs in the
@@ -56,7 +66,7 @@ fun parseMaxLink(url: String): MaxLink? {
     if (path.isEmpty()) return null
     val segments = path.split('/').filter { it.isNotEmpty() }
     if (segments.first().equals("joincall", ignoreCase = true)) {
-        val id = segments.drop(1).firstOrNull() ?: return null
+        val id = segments.getOrNull(1)?.takeIf(GROUP_CALL_TOKEN::matches) ?: return null
         return MaxLink.JoinCall(id)
     }
     // Everything else is an invite of some kind; the server decides what it points at.

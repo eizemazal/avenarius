@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
@@ -144,27 +145,30 @@ internal fun appColorScheme(
     dark: Boolean,
     accent: Accent,
 ): ColorScheme {
-    if (accent == Accent.SYSTEM) dynamicColorScheme(dark)?.let { return it }
-    val t = if (dark) accent.dark else accent.light
-    val partner = if (dark) accent.partner.dark else accent.partner.light
-    val base = if (dark) AvenariusColorsDark else AvenariusColorsLight
-    // Only the accent roles change: surfaces and text stay neutral whatever the accent.
-    return base.copy(
-        primary = t.primary,
-        onPrimary = t.onPrimary,
-        primaryContainer = t.container,
-        onPrimaryContainer = t.onContainer,
-        inversePrimary = if (dark) accent.light.primary else accent.dark.primary,
-        secondary = lerp(base.onSurfaceVariant, t.primary, 0.3f),
-        onSecondary = t.onPrimary,
-        secondaryContainer = t.container,
-        onSecondaryContainer = t.onContainer,
-        tertiary = partner.primary,
-        onTertiary = partner.onPrimary,
-        tertiaryContainer = partner.container,
-        onTertiaryContainer = partner.onContainer,
-        surfaceTint = t.primary,
-    )
+    val dynamic = if (accent == Accent.SYSTEM) dynamicColorScheme(dark) else null
+    if (dynamic != null) return dynamic
+    return remember(dark, accent) {
+        val t = if (dark) accent.dark else accent.light
+        val partner = if (dark) accent.partner.dark else accent.partner.light
+        val base = if (dark) AvenariusColorsDark else AvenariusColorsLight
+        // Only the accent roles change: surfaces and text stay neutral whatever the accent.
+        base.copy(
+            primary = t.primary,
+            onPrimary = t.onPrimary,
+            primaryContainer = t.container,
+            onPrimaryContainer = t.onContainer,
+            inversePrimary = if (dark) accent.light.primary else accent.dark.primary,
+            secondary = lerp(base.onSurfaceVariant, t.primary, 0.3f),
+            onSecondary = t.onPrimary,
+            secondaryContainer = t.container,
+            onSecondaryContainer = t.onContainer,
+            tertiary = partner.primary,
+            onTertiary = partner.onPrimary,
+            tertiaryContainer = partner.container,
+            onTertiaryContainer = partner.onContainer,
+            surfaceTint = t.primary,
+        )
+    }
 }
 
 /** Applies the appearance settings: color scheme plus whole-UI and text-only scaling. */
@@ -216,33 +220,33 @@ private val AppShapes =
 /** Onest (SIL OFL, full Cyrillic) in place of the platform face, on the M3 type scale. */
 @Composable
 private fun appTypography(): Typography {
-    val onest =
-        FontFamily(
-            Font(Res.font.onest_regular, FontWeight.Normal),
-            Font(Res.font.onest_medium, FontWeight.Medium),
-            Font(Res.font.onest_semibold, FontWeight.SemiBold),
-            Font(Res.font.onest_bold, FontWeight.Bold),
-        )
-    val base = Typography()
+    val regular = Font(Res.font.onest_regular, FontWeight.Normal)
+    val medium = Font(Res.font.onest_medium, FontWeight.Medium)
+    val semibold = Font(Res.font.onest_semibold, FontWeight.SemiBold)
+    val bold = Font(Res.font.onest_bold, FontWeight.Bold)
+    return remember(regular, medium, semibold, bold) {
+        val onest = FontFamily(regular, medium, semibold, bold)
+        val base = Typography()
 
-    fun TextStyle.onest(weight: FontWeight? = null) = copy(fontFamily = onest, fontWeight = weight ?: fontWeight)
-    return Typography(
-        displayLarge = base.displayLarge.onest(FontWeight.SemiBold),
-        displayMedium = base.displayMedium.onest(FontWeight.SemiBold),
-        displaySmall = base.displaySmall.onest(FontWeight.SemiBold),
-        headlineLarge = base.headlineLarge.onest(FontWeight.SemiBold).copy(fontSize = 28.sp, lineHeight = 36.sp),
-        headlineMedium = base.headlineMedium.onest(FontWeight.SemiBold).copy(fontSize = 24.sp, lineHeight = 32.sp),
-        headlineSmall = base.headlineSmall.onest(FontWeight.SemiBold).copy(fontSize = 22.sp, lineHeight = 28.sp),
-        titleLarge = base.titleLarge.onest(FontWeight.SemiBold),
-        titleMedium = base.titleMedium.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
-        titleSmall = base.titleSmall.onest(FontWeight.Medium),
-        bodyLarge = base.bodyLarge.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
-        bodyMedium = base.bodyMedium.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
-        bodySmall = base.bodySmall.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
-        labelLarge = base.labelLarge.onest(FontWeight.Medium),
-        labelMedium = base.labelMedium.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
-        labelSmall = base.labelSmall.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
-    )
+        fun TextStyle.onest(weight: FontWeight? = null) = copy(fontFamily = onest, fontWeight = weight ?: fontWeight)
+        Typography(
+            displayLarge = base.displayLarge.onest(FontWeight.SemiBold),
+            displayMedium = base.displayMedium.onest(FontWeight.SemiBold),
+            displaySmall = base.displaySmall.onest(FontWeight.SemiBold),
+            headlineLarge = base.headlineLarge.onest(FontWeight.SemiBold).copy(fontSize = 28.sp, lineHeight = 36.sp),
+            headlineMedium = base.headlineMedium.onest(FontWeight.SemiBold).copy(fontSize = 24.sp, lineHeight = 32.sp),
+            headlineSmall = base.headlineSmall.onest(FontWeight.SemiBold).copy(fontSize = 22.sp, lineHeight = 28.sp),
+            titleLarge = base.titleLarge.onest(FontWeight.SemiBold),
+            titleMedium = base.titleMedium.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
+            titleSmall = base.titleSmall.onest(FontWeight.Medium),
+            bodyLarge = base.bodyLarge.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
+            bodyMedium = base.bodyMedium.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
+            bodySmall = base.bodySmall.onest(FontWeight.Normal).copy(letterSpacing = 0.sp),
+            labelLarge = base.labelLarge.onest(FontWeight.Medium),
+            labelMedium = base.labelMedium.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
+            labelSmall = base.labelSmall.onest(FontWeight.Medium).copy(letterSpacing = 0.sp),
+        )
+    }
 }
 
 /**
@@ -291,9 +295,12 @@ internal fun Modifier.chatWallpaper(preset: Int): Modifier {
     val light = isLightTheme()
     val tint = cs.primary.copy(alpha = if (light) 0.08f else 0.06f)
     if (preset == 0) {
-        return drawBehind {
-            drawRect(base)
-            drawRect(Brush.verticalGradient(listOf(Color.Transparent, tint)))
+        return drawWithCache {
+            val gradient = Brush.verticalGradient(listOf(Color.Transparent, tint))
+            onDrawBehind {
+                drawRect(base)
+                drawRect(gradient)
+            }
         }
     }
     val ink = (if (light) Color.Black else Color.White).copy(alpha = 0.05f)
@@ -338,8 +345,10 @@ internal fun Modifier.chatWallpaper(preset: Int): Modifier {
  * [ColorScheme.onPrimary] body text reaches 4.5:1, so any accent or Material You scheme stays legible.
  */
 @Composable
-@ReadOnlyComposable
-internal fun outgoingBubbleColor(): Color = MaterialTheme.colorScheme.let { bubbleTone(it.primary, it.onPrimary) }
+internal fun outgoingBubbleColor(): Color {
+    val cs = MaterialTheme.colorScheme
+    return remember(cs.primary, cs.onPrimary) { bubbleTone(cs.primary, cs.onPrimary) }
+}
 
 internal fun bubbleTone(
     accent: Color,

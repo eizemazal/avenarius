@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -26,12 +24,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.avenarius.app.ui.TwoFaFlow
 import com.avenarius.app.ui.TwoFaStep
+import com.avenarius.app.ui.components.ConfirmAlertDialog
 import com.avenarius.app.ui.components.ErrorText
-import com.avenarius.app.ui.components.SmallSpinner
 import com.avenarius.app.ui.theme.Spacing
 
 /**
@@ -63,10 +60,32 @@ internal fun TwoFaScreen(
             StepForm(Modifier.padding(padding)) {
                 when (flow.step) {
                     TwoFaStep.INTRO -> IntroStep(flow.enabled, busy, error, onStartSetup)
-                    TwoFaStep.PASSWORD -> PasswordStep(flow.changing, busy, error, onSubmitPassword)
-                    TwoFaStep.HINT -> HintStep(busy, error, onSubmitHint)
+                    TwoFaStep.PASSWORD ->
+                        NewPasswordFieldsForm(
+                            heading = if (flow.changing) "Придумайте новый пароль" else "Придумайте пароль",
+                            headingStyle = MaterialTheme.typography.headlineSmall,
+                            busy = busy,
+                            error = error,
+                            onSubmit = onSubmitPassword,
+                        )
+                    TwoFaStep.HINT ->
+                        PasswordHintForm(
+                            headingStyle = MaterialTheme.typography.headlineSmall,
+                            blankButtonLabel = "Пропустить",
+                            filledButtonLabel = "Продолжить",
+                            busy = busy,
+                            error = error,
+                            onSubmit = onSubmitHint,
+                        )
                     TwoFaStep.EMAIL -> EmailStep(busy, error, onSubmitEmail, onSkipEmail)
-                    TwoFaStep.EMAIL_CODE -> EmailCodeStep(flow.pendingEmail, busy, error, onSubmitEmailCode)
+                    TwoFaStep.EMAIL_CODE ->
+                        EmailVerificationCodeForm(
+                            email = flow.pendingEmail,
+                            headingStyle = MaterialTheme.typography.headlineSmall,
+                            busy = busy,
+                            error = error,
+                            onSubmit = onSubmitEmailCode,
+                        )
                     TwoFaStep.DONE_SET ->
                         DoneStep(
                             title = if (flow.changing) "Вы изменили пароль" else "Вы установили пароль",
@@ -107,18 +126,6 @@ private fun StepForm(
 }
 
 @Composable
-private fun PrimaryButton(
-    label: String,
-    busy: Boolean,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
-    Button(onClick = onClick, enabled = !busy && enabled, modifier = Modifier.fillMaxWidth()) {
-        if (busy) SmallSpinner() else Text(label)
-    }
-}
-
-@Composable
 private fun IntroStep(
     enabled: Boolean?,
     busy: Boolean,
@@ -137,60 +144,7 @@ private fun IntroStep(
         style = MaterialTheme.typography.bodyMedium,
     )
     ErrorText(error)
-    PrimaryButton("Установить пароль", busy, onClick = onStart)
-}
-
-@Composable
-private fun PasswordStep(
-    changing: Boolean,
-    busy: Boolean,
-    error: String?,
-    onSubmit: (String, String) -> Unit,
-) {
-    var password by remember { mutableStateOf("") }
-    var repeat by remember { mutableStateOf("") }
-    Text(if (changing) "Придумайте новый пароль" else "Придумайте пароль", style = MaterialTheme.typography.headlineSmall)
-    OutlinedTextField(
-        value = password,
-        onValueChange = { password = it },
-        label = { Text("Пароль") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        modifier = Modifier.fillMaxWidth(),
-    )
-    OutlinedTextField(
-        value = repeat,
-        onValueChange = { repeat = it },
-        label = { Text("Повторите пароль") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        isError = repeat.isNotEmpty() && repeat != password,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    ErrorText(error)
-    PrimaryButton("Продолжить", busy, enabled = password.isNotEmpty() && repeat.isNotEmpty()) { onSubmit(password, repeat) }
-}
-
-@Composable
-private fun HintStep(
-    busy: Boolean,
-    error: String?,
-    onSubmit: (String) -> Unit,
-) {
-    var hint by remember { mutableStateOf("") }
-    Text("Подсказка (необязательно)", style = MaterialTheme.typography.headlineSmall)
-    Text("Она поможет вспомнить пароль. Подсказка не должна совпадать с паролем.", style = MaterialTheme.typography.bodyMedium)
-    OutlinedTextField(
-        value = hint,
-        onValueChange = { hint = it },
-        label = { Text("Введите подсказку") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    ErrorText(error)
-    PrimaryButton(if (hint.isBlank()) "Пропустить" else "Продолжить", busy) { onSubmit(hint) }
+    BusySubmitButton("Установить пароль", busy, onClick = onStart)
 }
 
 @Composable
@@ -215,30 +169,8 @@ private fun EmailStep(
         modifier = Modifier.fillMaxWidth(),
     )
     ErrorText(error)
-    PrimaryButton("Указать почту", busy, enabled = email.contains('@')) { onSubmit(email) }
+    BusySubmitButton("Указать почту", busy, enabled = email.contains('@')) { onSubmit(email) }
     TextButton(onClick = onSkip, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text("Пропустить") }
-}
-
-@Composable
-private fun EmailCodeStep(
-    email: String?,
-    busy: Boolean,
-    error: String?,
-    onSubmit: (String) -> Unit,
-) {
-    var code by remember { mutableStateOf("") }
-    Text("Какой код пришёл на почту?", style = MaterialTheme.typography.headlineSmall)
-    Text("Проверьте почту ${email ?: ""}".trim(), style = MaterialTheme.typography.bodyMedium)
-    OutlinedTextField(
-        value = code,
-        onValueChange = { code = it.filter { ch -> ch.isLetterOrDigit() } },
-        label = { Text("Код") },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-        modifier = Modifier.fillMaxWidth(),
-    )
-    ErrorText(error)
-    PrimaryButton("Продолжить", busy, enabled = code.isNotEmpty()) { onSubmit(code) }
 }
 
 @Composable
@@ -248,24 +180,16 @@ private fun CheckStep(
     error: String?,
     onSubmit: (String) -> Unit,
 ) {
-    var password by remember { mutableStateOf("") }
     Text("Включён", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
     Text("Введите пароль для входа", style = MaterialTheme.typography.headlineSmall)
     Text("Чтобы изменить или отключить пароль, сначала подтвердите текущий.", style = MaterialTheme.typography.bodyMedium)
-    if (!hint.isNullOrBlank()) {
-        Text("Подсказка: $hint", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-    OutlinedTextField(
-        value = password,
-        onValueChange = { password = it },
-        label = { Text("Пароль") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        modifier = Modifier.fillMaxWidth(),
+    ExistingPasswordCheckForm(
+        hint = hint,
+        submitLabel = "Продолжить",
+        busy = busy,
+        error = error,
+        onSubmit = onSubmit,
     )
-    ErrorText(error)
-    PrimaryButton("Продолжить", busy, enabled = password.isNotEmpty()) { onSubmit(password) }
 }
 
 @Composable
@@ -278,17 +202,14 @@ private fun ManageStep(
 ) {
     var confirmDisable by remember { mutableStateOf(false) }
     if (confirmDisable) {
-        AlertDialog(
-            onDismissRequest = { confirmDisable = false },
-            title = { Text("Хотите отключить пароль для входа?") },
-            text = { Text("Для входа понадобится только код из СМС.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDisable = false
-                    onDisable()
-                }) { Text("Отключить пароль") }
-            },
-            dismissButton = { TextButton(onClick = { confirmDisable = false }) { Text("Оставить пароль") } },
+        ConfirmAlertDialog(
+            onDismiss = { confirmDisable = false },
+            title = "Хотите отключить пароль для входа?",
+            text = "Для входа понадобится только код из СМС.",
+            confirmLabel = "Отключить пароль",
+            dismissLabel = "Оставить пароль",
+            onConfirm = onDisable,
+            confirmColor = MaterialTheme.colorScheme.primary,
         )
     }
     Text("Ваш профиль дополнительно защищён", style = MaterialTheme.typography.headlineSmall)
@@ -302,7 +223,7 @@ private fun ManageStep(
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
     ErrorText(error)
-    PrimaryButton("Изменить пароль", busy, onClick = onChangePassword)
+    BusySubmitButton("Изменить пароль", busy, onClick = onChangePassword)
     OutlinedButton(onClick = { confirmDisable = true }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
         Text("Отключить пароль", color = MaterialTheme.colorScheme.error)
     }
@@ -316,5 +237,5 @@ private fun DoneStep(
 ) {
     Text(title, style = MaterialTheme.typography.headlineSmall)
     Text(text, style = MaterialTheme.typography.bodyMedium)
-    PrimaryButton("Готово", busy = false, onClick = onBack)
+    BusySubmitButton("Готово", busy = false, onClick = onBack)
 }
