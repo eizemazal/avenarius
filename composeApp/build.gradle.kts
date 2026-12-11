@@ -111,17 +111,10 @@ kotlin {
 
 android {
     namespace = "com.avenarius.app"
-    compileSdk {
-        version =
-            release(
-                libs.versions.android.compileSdk
-                    .get()
-                    .toInt(),
-            ) {
-                // Coil 3.7 and Compose 1.13 AARs require API 37.1+ to be compiled against.
-                minorApiLevel = 2
-            }
-    }
+    compileSdk =
+        libs.versions.android.compileSdk
+            .get()
+            .toInt()
 
     defaultConfig {
         applicationId = "com.avenarius.app"

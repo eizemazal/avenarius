@@ -1,6 +1,7 @@
 package com.avenarius.app.net
 
 import com.avenarius.app.model.CallKind
+import com.avenarius.app.model.MaxLink
 import com.avenarius.app.model.MediaContent
 import com.avenarius.app.model.MediaType
 import com.avenarius.app.model.MessageStatus
@@ -22,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -103,6 +105,36 @@ private fun memContent(
     }
 
 class MaxClientFullTest {
+    @Test
+    fun createsConferenceInviteAndJoinsUsingTheLinkToken(): Unit =
+        runBlocking {
+            val transport = FakePacketTransport()
+            val client = MaxClient(transport = transport)
+            transport.handler = { op, _ ->
+                when (op) {
+                    76 -> buildJsonObject { put("conversationId", "room") }
+                    84 -> buildJsonObject { put("joinLink", "https://max.ru/joincall/room-token") }
+                    166 ->
+                        buildJsonObject {
+                            put("conversationId", "room")
+                            put("internalParams", """{"id":{"internal":117},"endpoint":"wss://sfu.example/ws2"}""")
+                        }
+                    else -> error("Unexpected opcode $op")
+                }
+            }
+
+            val invite = client.createGroupCall()
+            assertEquals(MaxLink.JoinCall("room-token"), invite)
+            val setup = client.joinGroupCall(invite)
+            assertEquals("room", setup.conversationId)
+            assertEquals(117L, setup.internalId)
+            assertEquals("wss://sfu.example/ws2", setup.wsEndpoint)
+            assertEquals(listOf(76, 84, 166), transport.requests.map { it.first })
+            assertEquals(JsonPrimitive("room"), transport.requests[1].second["conversationId"])
+            assertEquals(JsonPrimitive("room-token"), transport.requests[2].second["joinLink"])
+            assertEquals(JsonPrimitive(false), transport.requests[2].second["isVideo"])
+        }
+
     @Test
     fun connectHandshakeStartAuthCheckCodeRegisterCheckPasswordAndAuthFailures(): Unit =
         runBlocking {

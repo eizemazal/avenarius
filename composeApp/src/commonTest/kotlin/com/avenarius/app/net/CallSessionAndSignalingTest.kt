@@ -5,6 +5,7 @@ import com.avenarius.app.model.CallSetup
 import com.avenarius.app.model.CallStatus
 import com.avenarius.app.model.IceServer
 import com.avenarius.app.model.IncomingCall
+import com.avenarius.app.model.MaxLink
 import com.avenarius.app.model.MediaContent
 import com.avenarius.app.model.Message
 import com.avenarius.app.model.OutAttach
@@ -23,6 +24,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -36,7 +39,7 @@ import kotlin.test.assertTrue
 private class FakeSignalingSocket : SignalingSocket {
     val frames = Channel<Frame>(Channel.UNLIMITED)
     override val incoming: ReceiveChannel<Frame> get() = frames
-    val sent = mutableListOf<String>()
+    val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
     var closed = false
 
     override suspend fun send(text: String) {
@@ -200,6 +203,84 @@ class CallSessionAndSignalingTest {
             wsEndpoint = "wss://sfu.example/ws2?token=abc",
             iceServers = listOf(IceServer(listOf("stun:stun.example:3478"))),
         )
+
+    @Test
+    fun conferenceCreatesAndJoinsMutedAndHandlesSfuOfferAndParticipantDeparture(): Unit =
+        runBlocking {
+            val invite = MaxLink.JoinCall("invite-token")
+            val created = CompletableDeferred<Unit>()
+            val joined = CompletableDeferred<MaxLink.JoinCall>()
+            val api =
+                object : MaxApi by DemoMaxApi() {
+                    override suspend fun createGroupCall(): MaxLink.JoinCall {
+                        created.complete(Unit)
+                        return invite
+                    }
+
+                    override suspend fun joinGroupCall(invite: MaxLink.JoinCall): CallSetup {
+                        joined.complete(invite)
+                        return sampleSetup
+                    }
+                }
+            val engine = FakeCallEngine()
+            val socket = FakeSignalingSocket()
+            val url = CompletableDeferred<String>()
+            val http = HttpClient(MockEngine { respondOk() })
+            val session =
+                CallSession(
+                    api = api,
+                    nowMs = { 123L },
+                    engineFactory = { _, video ->
+                        assertFalse(video)
+                        engine
+                    },
+                    signalingFactory = { setup, target ->
+                        CallSignaling(setup, target, http) { _, endpoint ->
+                            url.complete(endpoint)
+                            socket
+                        }
+                    },
+                )
+            try {
+                session.enterGroupCall()
+                withTimeout(3_000) { created.await() }
+                assertEquals(invite, withTimeout(3_000) { joined.await() })
+                assertTrue("tgt=start" in withTimeout(3_000) { url.await() })
+                assertFalse(engine.micOn)
+                assertEquals(invite.url, session.state.value?.inviteUrl)
+
+                socket.frames.send(Frame.Text("""{"notification":"connection","conversation":{"topology":"SERVER"}}"""))
+                val offer = "v=0\r\na=ssrc:17 cname:a\r\na=ssrc:17 msid:a\r\na=ssrc:23 cname:b\r\n"
+                val frame =
+                    """{"notification":"producer-updated","sessionId":42,"description":{"sdp":${JsonPrimitive(offer)}}}"""
+                socket.frames.send(Frame.Text(frame))
+                awaitCondition { socket.sent.any { "accept-producer" in it } }
+                assertEquals(listOf("offer" to offer), engine.remoteDescriptions)
+                val commands = socket.sent.map { Json.parseToJsonElement(it).jsonObject }
+                assertEquals(
+                    listOf("accept-call", "change-media-settings", "allocate-consumer", "accept-producer"),
+                    commands.map { it["command"]?.jsonPrimitive?.content },
+                )
+                val media = commands.first()["mediaSettings"]!!.jsonObject
+                assertEquals(JsonPrimitive(false), media["isAudioEnabled"])
+                assertEquals(JsonPrimitive(42), commands.last()["sessionId"])
+                assertEquals(listOf("17", "23"), commands.last()["ssrcs"]?.jsonArray?.map { it.jsonPrimitive.content })
+
+                engine.events.emit(CallEngineEvent.Connected)
+                awaitCondition { session.state.value?.status == CallStatus.ACTIVE }
+                socket.frames.send(Frame.Text("""{"notification":"hungup","participantId":35,"reason":"HUNGUP"}"""))
+                socket.frames.send(Frame.Text("ping"))
+                awaitCondition { "pong" in socket.sent }
+                socket.frames.send(Frame.Text(frame))
+                awaitCondition { socket.sent.count { "accept-producer" in it } == 2 }
+                assertEquals(CallStatus.ACTIVE, session.state.value?.status)
+                socket.frames.send(Frame.Text("""{"notification":"closed-conversation"}"""))
+                awaitCondition { session.state.value?.status == CallStatus.ENDED }
+            } finally {
+                session.hangup()
+                http.close()
+            }
+        }
 
     @Test
     fun demoMaxApiAndMaxApiDefaultsCoverage() =

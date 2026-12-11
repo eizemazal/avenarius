@@ -38,6 +38,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -794,6 +795,8 @@ class CallComprehensiveTest : BaseAppViewModelTest() {
                 )
             val received = Channel<IncomingCall>(Channel.UNLIMITED)
             val collector = launch(start = CoroutineStart.UNDISPATCHED) { client.incomingCalls.collect { received.send(it) } }
+
+            withTimeout(3_000) { transport.events.subscriptionCount.first { it > 0 } }
 
             // Push 1: audio call using fallback field names (`callId`, `initiatorId`)
             transport.events.emit(

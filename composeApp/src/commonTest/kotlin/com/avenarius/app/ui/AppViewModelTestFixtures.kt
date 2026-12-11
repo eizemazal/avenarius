@@ -968,6 +968,7 @@ abstract class BaseAppViewModelTest {
             voiceSendRetryDelayMs = 0,
             voicePlayer = player,
             ioDispatcher = Dispatchers.Main.immediate,
+            groupCallsAvailable = false,
         )
 
     /** Logs in (token preset) and returns a ViewModel already on the CHATS screen. */

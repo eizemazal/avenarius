@@ -8,6 +8,7 @@ import com.avenarius.app.model.CallState
 import com.avenarius.app.model.CallStatus
 import com.avenarius.app.model.IceServer
 import com.avenarius.app.model.IncomingCall
+import com.avenarius.app.model.MaxLink
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -25,6 +26,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration.Companion.milliseconds
 
 /** Owns the lifetime of one outgoing or incoming call and its SDP/ICE negotiation. */
@@ -58,6 +62,7 @@ class CallSession(
     private inner class Attempt(
         val peerId: Long,
         var incoming: IncomingCall? = null,
+        val group: Boolean = false,
     ) {
         val job = SupervisorJob(scope.coroutineContext[Job])
         val calls = CoroutineScope(scope.coroutineContext + job)
@@ -107,6 +112,44 @@ class CallSession(
             }
         callLog("placeCall isVideo=$isVideo")
         requestSetup(attempt, isVideo, caller = true) { api.startCall(peerId, isVideo) }
+    }
+
+    internal fun enterGroupCall(invite: MaxLink.JoinCall? = null) {
+        val attempt =
+            synchronized(lock) {
+                if (_state.value != null) return
+                val next = Attempt(peerId = 0, group = true)
+                activeAttempt = next
+                _state.value =
+                    CallState(
+                        conversationId = "",
+                        peerId = 0,
+                        chatId = 0,
+                        kind = CallKind.AUDIO,
+                        direction = CallDirection.OUTGOING,
+                        status = CallStatus.CONNECTING,
+                        peerName = "Групповой звонок",
+                        media = CallMediaState(micEnabled = false, cameraEnabled = false, speakerOn = true),
+                        isGroup = true,
+                        inviteUrl = invite?.url,
+                    )
+                next.ringTimeout =
+                    next.calls.launch {
+                        delay(outgoingRingTimeoutMs)
+                        finish(
+                            next,
+                            "Не удалось подключиться к конференции",
+                            notifyReason = "FAILED",
+                            expectedStatus = CallStatus.CONNECTING,
+                        )
+                    }
+                next
+            }
+        requestSetup(attempt, isVideo = false, caller = false) {
+            val link = invite ?: api.createGroupCall()
+            updateAttempt(attempt) { it.copy(inviteUrl = link.url) }
+            api.joinGroupCall(link)
+        }
     }
 
     fun onIncomingCall(
@@ -244,7 +287,7 @@ class CallSession(
                         null
                     }
                 }
-            if (lateReason != null && setup.conversationId.isNotEmpty()) {
+            if (lateReason != null && setup.conversationId.isNotEmpty() && !attempt.group) {
                 runCatching { api.hangupCall(setup.conversationId, lateReason, attempt.peerId) }
             }
         }
@@ -260,7 +303,7 @@ class CallSession(
         val eng = engineFactory(setup.iceServers, isVideo)
         val sig =
             try {
-                signalingFactory(setup, if (caller) "start" else "accept")
+                signalingFactory(setup, if (caller || attempt.group) "start" else "accept")
             } catch (failure: Throwable) {
                 runCatching { eng.close() }
                 throw failure
@@ -288,9 +331,11 @@ class CallSession(
         val negotiation = Negotiation(attempt, setup, eng, sig, caller)
         negotiation.subscribe()
         sig.connect()
-        negotiation.enqueue(if (caller) "announce media settings" else "accept call") {
-            if (caller) signalingConnected()
-            sendMediaSettings(accept = !caller)
+        if (!attempt.group) {
+            negotiation.enqueue(if (caller) "announce media settings" else "accept call") {
+                if (caller) signalingConnected()
+                sendMediaSettings(accept = !caller)
+            }
         }
         attempt.calls.launch {
             for (change in attempt.mediaChanges) {
@@ -328,6 +373,8 @@ class CallSession(
 
         // Observe an offer even while the consumer is suspended creating the fallback offer.
         private val remoteOfferObserved = MutableStateFlow(false)
+        private var conferenceJoined = false
+        private var conferenceConsumerAllocated = false
         private var remoteParticipantId = 0L
         private var offerSent = false
         private var offerTimer: Job? = null
@@ -403,7 +450,8 @@ class CallSession(
         }
 
         private fun scheduleCallerOffer() {
-            if (!caller || offerSent || remoteParticipantId == 0L || offerTimer != null) return
+            if (attempt.group && (!conferenceJoined || conferenceConsumerAllocated)) return
+            if ((!caller && !attempt.group) || offerSent || remoteParticipantId == 0L || offerTimer != null) return
             offerTimer =
                 attempt.calls.launch {
                     delay(offerGlareDelayMs)
@@ -501,6 +549,7 @@ class CallSession(
         }
 
         private suspend fun onRemoteSdp(sdp: CallSignaling.RemoteSdp) {
+            if (conferenceConsumerAllocated) return
             val isOffer = sdp.type.equals("offer", ignoreCase = true)
             val peerFromSdp = sdp.participantId.takeIf { it != 0L && it != setup.internalId }
             if (isOffer) {
@@ -538,6 +587,7 @@ class CallSession(
         }
 
         private suspend fun onRemoteCandidate(candidate: CallSignaling.RemoteCandidate) {
+            if (conferenceConsumerAllocated) return
             learnParticipant(candidate.participantId)
             runCatching { eng.addRemoteCandidate(candidate.candidate, candidate.sdpMid, candidate.sdpMLineIndex) }
                 .onFailure { err -> callLog("addRemoteCandidate error (${err::class.simpleName}: ${err.message})") }
@@ -545,6 +595,7 @@ class CallSession(
         }
 
         suspend fun sendMediaSettings(accept: Boolean = false) {
+            if (attempt.group && !conferenceJoined && !accept) return
             val media = mediaFor(attempt) ?: return
             val settings = media.micEnabled to media.cameraEnabled
             if (accept) {
@@ -589,7 +640,9 @@ class CallSession(
 
         private suspend fun onSignalingEvent(event: CallSignaling.SignalingEvent) {
             when (event) {
-                is CallSignaling.SignalingEvent.Connected -> signalingConnected()
+                is CallSignaling.SignalingEvent.Connected -> {
+                    if (attempt.group) connectConference(event.raw) else signalingConnected()
+                }
                 is CallSignaling.SignalingEvent.PeerRegistered -> {
                     learnParticipant(event.participantId)
                     if (event.participantId != 0L && event.participantId != setup.internalId) {
@@ -616,17 +669,68 @@ class CallSession(
                     }
                 }
                 is CallSignaling.SignalingEvent.Hungup -> {
+                    if (attempt.group && event.participantId != 0L && event.participantId != setup.internalId) return
                     synchronized(lock) {
                         if (activeAttempt === attempt) finish(attempt, peerEndReason(event.reason))
                     }
                 }
-                else -> Unit
+                is CallSignaling.SignalingEvent.Other -> if (attempt.group) onConferenceEvent(event)
+            }
+        }
+
+        private suspend fun connectConference(raw: JsonObject) {
+            if (conferenceJoined) return
+            val params = raw["conversationParams"] as? JsonObject
+            val ice = params?.let(::parseCallIceServers).orEmpty()
+            if (ice.isNotEmpty()) eng.updateIceServers(ice)
+            sendMediaSettings(accept = true)
+            conferenceJoined = true
+            val conversation = raw["conversation"] as? JsonObject
+            val topology = (conversation?.get("topology") as? JsonPrimitive)?.contentOrNull
+            if (topology != "P2P" && topology != "DIRECT") allocateConferenceConsumer()
+        }
+
+        private suspend fun allocateConferenceConsumer() {
+            if (conferenceConsumerAllocated) return
+            conferenceConsumerAllocated = true
+            offerTimer?.cancel()
+            localSdpParticipantId = null
+            gatheredCandidates.clear()
+            sig.allocateConferenceConsumer()
+        }
+
+        private suspend fun onConferenceEvent(event: CallSignaling.SignalingEvent.Other) {
+            val raw = event.raw
+            when (event.kind) {
+                "topology-changed" -> if ((raw["topology"] as? JsonPrimitive)?.contentOrNull == "SERVER") allocateConferenceConsumer()
+                "producer-updated" -> {
+                    val description = raw["description"]
+                    val sdp =
+                        when (description) {
+                            is JsonPrimitive -> description.contentOrNull
+                            is JsonObject -> ((description["sdp"] ?: description["description"]) as? JsonPrimitive)?.contentOrNull
+                            else -> null
+                        } ?: error("Conference producer did not include an SDP offer")
+                    eng.setRemoteDescription("offer", sdp)
+                    val ssrcs =
+                        CONFERENCE_SSRC
+                            .findAll(sdp)
+                            .map { it.groupValues[1] }
+                            .distinct()
+                            .toList()
+                    sig.acceptConferenceProducer(eng.createConferenceAnswer(), raw["sessionId"], ssrcs)
+                }
+                "error" ->
+                    if ((raw["error"] as? JsonPrimitive)?.contentOrNull == "conversation-ended") {
+                        finish(attempt, "Звонок завершён")
+                    }
             }
         }
 
         private suspend fun onEngineEvent(event: CallEngineEvent) {
             when (event) {
                 is CallEngineEvent.LocalCandidate -> {
+                    if (conferenceConsumerAllocated) return
                     gatheredCandidates.add(event)
                     flushCandidates()
                 }
@@ -644,6 +748,7 @@ class CallSession(
                 CallEngineEvent.Connected -> {
                     callLog("engine ICE connected peerAccepted=$peerAccepted")
                     iceConnected = true
+                    if (attempt.group) attempt.ringTimeout?.cancel()
                     updateAttempt(attempt) { if (peerAccepted) connected(it) else ringing(it) }
                 }
                 CallEngineEvent.Disconnected -> {
@@ -738,7 +843,7 @@ class CallSession(
     fun hangup() {
         synchronized(lock) {
             val attempt = activeAttempt ?: return
-            val reason = if (_state.value?.status == CallStatus.ACTIVE) "HUNGUP" else "CANCELED"
+            val reason = if (attempt.group || _state.value?.status == CallStatus.ACTIVE) "HUNGUP" else "CANCELED"
             finish(attempt, null, notifyReason = reason)
         }
     }
@@ -774,7 +879,7 @@ class CallSession(
                     runCatching { sig?.close() }
                     runCatching { eng?.close() }
                 }
-            if (notifyReason != null && current.conversationId.isNotEmpty()) {
+            if (notifyReason != null && current.conversationId.isNotEmpty() && !attempt.group) {
                 scope.launch { runCatching { api.hangupCall(current.conversationId, notifyReason, attempt.peerId) } }
             }
             _state.value = current.copy(status = CallStatus.ENDED, ringingPeer = false, progressText = null, endReason = reason)

@@ -245,7 +245,7 @@ internal fun MainScreen(
             },
             onCreateGroupCall = {
                 showContactsMenu = false
-                vm.showNotice("Групповые звонки пока не поддерживаются")
+                vm.startGroupCall()
             },
             onSearchByPhone = {
                 showContactsMenu = false

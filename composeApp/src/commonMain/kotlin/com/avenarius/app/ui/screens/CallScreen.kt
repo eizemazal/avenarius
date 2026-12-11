@@ -40,6 +40,7 @@ import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.CallVideoRenderer
 import com.avenarius.app.ui.components.Avatar
 import com.avenarius.app.ui.nowMillis
+import com.avenarius.app.ui.shareText
 import com.avenarius.app.ui.theme.Radius
 import com.avenarius.app.ui.theme.Spacing
 import com.avenarius.app.util.formatElapsedDuration
@@ -254,19 +255,32 @@ internal fun CallScreen(
                         contentDescription = "Микрофон",
                         size = buttonSize,
                     )
-                    RoundCallButton(
-                        icon = if (call.media.cameraEnabled) AppIcons.Video else AppIcons.VideoOff,
-                        bg =
-                            if (call.media.cameraEnabled) {
-                                MaterialTheme.colorScheme.surfaceContainerHighest
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            },
-                        tint = if (call.media.cameraEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface,
-                        onClick = onToggleCamera,
-                        contentDescription = "Камера",
-                        size = buttonSize,
-                    )
+                    if (call.isGroup) {
+                        call.inviteUrl?.let { link ->
+                            RoundCallButton(
+                                icon = AppIcons.Share,
+                                bg = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                onClick = { shareText(link) },
+                                contentDescription = "Поделиться ссылкой на звонок",
+                                size = buttonSize,
+                            )
+                        }
+                    } else {
+                        RoundCallButton(
+                            icon = if (call.media.cameraEnabled) AppIcons.Video else AppIcons.VideoOff,
+                            bg =
+                                if (call.media.cameraEnabled) {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            tint = if (call.media.cameraEnabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surface,
+                            onClick = onToggleCamera,
+                            contentDescription = "Камера",
+                            size = buttonSize,
+                        )
+                    }
                     if (call.media.cameraEnabled) {
                         RoundCallButton(
                             icon = AppIcons.SwitchCamera,

@@ -93,6 +93,14 @@ interface CallSignalingClient {
         cameraEnabled: Boolean,
     )
 
+    suspend fun allocateConferenceConsumer(): Unit = error("Conference signaling is unavailable")
+
+    suspend fun acceptConferenceProducer(
+        description: String,
+        sessionId: JsonElement?,
+        ssrcs: List<String>,
+    ): Unit = error("Conference signaling is unavailable")
+
     suspend fun hangup(reason: String = "HUNGUP")
 
     fun close()
@@ -297,7 +305,7 @@ class CallSignaling(
             "hungup", "closed-conversation" -> {
                 val reason = msg["reason"].asStringOrNull()
                 callLog("rx $kind reason=$reason")
-                _events.emit(SignalingEvent.Hungup(reason))
+                _events.emit(SignalingEvent.Hungup(reason, if (kind == "hungup") participantId else 0))
             }
             "response" -> {
                 // The accept-call / join response carries the remote participant id(s).
@@ -400,6 +408,26 @@ class CallSignaling(
         cameraEnabled: Boolean,
     ) = sendCommand(CMD_CHANGE_MEDIA_SETTINGS, required = true, fatalOnSendFailure = false) {
         putMediaSettings(micEnabled, cameraEnabled)
+    }
+
+    override suspend fun allocateConferenceConsumer() =
+        sendCommand("allocate-consumer", required = true, fatalOnSendFailure = true) {
+            putJsonObject("capabilities") {
+                put("audioMix", true)
+                put("singleSession", true)
+                put("unifiedPlan", true)
+                put("videoTracksCount", 0)
+            }
+        }
+
+    override suspend fun acceptConferenceProducer(
+        description: String,
+        sessionId: JsonElement?,
+        ssrcs: List<String>,
+    ) = sendCommand("accept-producer", required = true, fatalOnSendFailure = true) {
+        put("description", description)
+        if (sessionId != null) put("sessionId", sessionId)
+        if (ssrcs.isNotEmpty()) put("ssrcs", JsonArray(ssrcs.map(::JsonPrimitive)))
     }
 
     /** Ends the call on the SFU. */

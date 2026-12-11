@@ -436,14 +436,7 @@ internal fun ChatScreen(
 
     // Index of the first unread message (the divider sits just before it).
     // More unread than loaded: the oldest loaded one (reaching the top then pages back the rest).
-    val firstUnread =
-        remember(messages, unreadAtOpen, firstUnreadMessageId) {
-            when {
-                firstUnreadMessageId != null -> messages.indexOfFirst { it.id == firstUnreadMessageId }
-                unreadAtOpen > 0 && messages.isNotEmpty() -> (messages.size - unreadAtOpen).coerceAtLeast(0)
-                else -> -1
-            }
-        }
+    val firstUnread = if (unreadAtOpen > 0 && messages.isNotEmpty()) (messages.size - unreadAtOpen).coerceAtLeast(0) else -1
 
     // Saved (with the list state), so coming back from the info page keeps the place instead of re-running the open jump.
     val positionedState = rememberSaveable(chat?.id) { mutableStateOf(false) }

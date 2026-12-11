@@ -725,6 +725,7 @@ class AppViewModelAdditionalTest {
                 voicePlayer = voice,
                 callSession = session,
                 ioDispatcher = Dispatchers.Main.immediate,
+                groupCallsAvailable = false,
             )
         vmStore.put("vm-${++vmSeq}", vm)
         return vm to api

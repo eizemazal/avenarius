@@ -49,20 +49,6 @@ internal fun expandIceServerUrls(urls: List<String>): List<String> =
     }.distinct()
 
 /**
- * Adds `?transport=tcp` fallback entries for bare `turn:` URLs so restrictive Wi-Fi or
- * roaming cellular networks can relay media over TCP when UDP TURN forwarding is blocked.
- */
-internal fun expandIceServerUrls(urls: List<String>): List<String> =
-    buildList {
-        for (url in urls) {
-            add(url)
-            if (url.startsWith("turn:", ignoreCase = true) && !url.contains('?')) {
-                add("$url?transport=tcp")
-            }
-        }
-    }.distinct()
-
-/**
  * Android WebRTC media engine, backed by the standard Google WebRTC library
  * (io.getstream:stream-webrtc-android — BSD, not VK's binaries). Owns a single
  * PeerConnection with our mic (+ camera) tracks, and surfaces the remote tracks
@@ -132,6 +118,7 @@ internal class AndroidCallEngine(
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                iceGatheringComplete.value = state == PeerConnection.IceGatheringState.COMPLETE
                 callLog("pc iceGatheringState=$state")
             }
 
@@ -145,29 +132,7 @@ internal class AndroidCallEngine(
         }
 
     init {
-        val rtc =
-            PeerConnection
-                .RTCConfiguration(
-                    iceServers.map { s ->
-                        val b = PeerConnection.IceServer.builder(expandIceServerUrls(s.urls))
-                        if (s.username != null) b.setUsername(s.username)
-                        if (s.credential != null) b.setPassword(s.credential)
-                        b.createIceServer()
-                    },
-                ).apply {
-                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                    enableImplicitRollback = true
-                    continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-                    bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-                    rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-                    // Keep ICE candidate pairs alive across the full 60s outgoing ring window:
-                    // the SFU sends its SDP offer + host candidates immediately while the callee
-                    // is still ringing (DIALING), and WebRTC's default 15s unwritable timeout
-                    // would otherwise prune all pairs and emit FAILED mid-ring.
-                    iceUnwritableTimeMs = ICE_RING_UNWRITABLE_TIME_MS
-                    iceUnwritableMinChecks = ICE_RING_UNWRITABLE_MIN_CHECKS
-                }
-        pc = factory.createPeerConnection(rtc, observer)
+        pc = factory.createPeerConnection(rtcConfiguration(iceServers), observer)
         if (pc == null) callLog("pc createPeerConnection returned null")
         addLocalTracks()
         setupAudioRouting()

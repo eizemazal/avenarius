@@ -6,6 +6,7 @@ import com.avenarius.app.model.CallSetup
 import com.avenarius.app.model.Chat
 import com.avenarius.app.model.ChatFolder
 import com.avenarius.app.model.IncomingCall
+import com.avenarius.app.model.MaxLink
 import com.avenarius.app.model.MediaContent
 import com.avenarius.app.model.Message
 import com.avenarius.app.model.OutAttach
@@ -388,6 +389,10 @@ interface MaxApi {
         peerId: Long,
         isVideo: Boolean,
     ): CallSetup
+
+    suspend fun createGroupCall(): MaxLink.JoinCall = error("Групповые звонки недоступны")
+
+    suspend fun joinGroupCall(invite: MaxLink.JoinCall): CallSetup = error("Групповые звонки недоступны")
 
     /**
      * Ends or declines the call [conversationId] on the Max socket. [reason] is one of

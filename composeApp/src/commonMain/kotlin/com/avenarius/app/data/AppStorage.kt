@@ -121,15 +121,6 @@ class Prefs(
                 ?.filter { it.isNotBlank() } ?: emptyList()
         set(value) = storage.putString(KEY_RECENT_EMOJIS, value.joinToString(",").ifEmpty { null })
 
-    /** Most recently picked emojis (newline/tab-free tokens separated by commas); survives logout. */
-    var recentEmojis: List<String>
-        get() =
-            storage
-                .getString(KEY_RECENT_EMOJIS)
-                ?.split(',')
-                ?.filter { it.isNotBlank() } ?: emptyList()
-        set(value) = storage.putString(KEY_RECENT_EMOJIS, value.joinToString(",").ifEmpty { null })
-
     /** Accent color name (see Accent); like the theme, survives logout. */
     var accent: String?
         get() = storage.getString(KEY_ACCENT)
