@@ -27,6 +27,10 @@ interface CallEngine {
     /** Creates the local SDP answer (only valid after a remote offer was set). */
     suspend fun createAnswer(): String
 
+    suspend fun createConferenceAnswer(): String = createAnswer()
+
+    fun updateIceServers(iceServers: List<IceServer>) {}
+
     /** Adds a remote trickle ICE candidate. */
     fun addRemoteCandidate(
         candidate: String,
@@ -37,6 +41,8 @@ interface CallEngine {
     fun setMicEnabled(enabled: Boolean)
 
     fun setCameraEnabled(enabled: Boolean)
+
+    fun setSpeakerEnabled(enabled: Boolean) {}
 
     fun switchCamera()
 
@@ -52,8 +58,14 @@ sealed interface CallEngineEvent {
         val sdpMLineIndex: Int?,
     ) : CallEngineEvent
 
+    /** ICE connectivity checks have started. */
+    data object Checking : CallEngineEvent
+
     /** ICE/DTLS connected — media is flowing. */
     data object Connected : CallEngineEvent
+
+    /** ICE connectivity temporarily interrupted (attempting recovery). */
+    data object Disconnected : CallEngineEvent
 
     /** The remote peer's video track appeared or went away. */
     data class RemoteVideo(
@@ -72,3 +84,5 @@ expect fun createCallEngine(
     iceServers: List<IceServer>,
     video: Boolean,
 ): CallEngine
+
+internal expect val supportsGroupCalls: Boolean

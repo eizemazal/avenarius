@@ -1,9 +1,6 @@
 package com.avenarius.app.ui.screens
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,10 +12,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.selection.toggleable
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -40,7 +36,9 @@ import com.avenarius.app.model.Chat
 import com.avenarius.app.model.ChatFolder
 import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.components.AppSheet
+import com.avenarius.app.ui.components.ConfirmAlertDialog
 import com.avenarius.app.ui.components.PillTextField
+import com.avenarius.app.ui.components.SelectionCircle
 import com.avenarius.app.ui.components.SheetAction
 import com.avenarius.app.ui.components.clickableRow
 import com.avenarius.app.ui.theme.Radius
@@ -56,17 +54,13 @@ private fun DeleteFolderDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Удалить папку «${folder.title}»?") },
-        text = { Text("Чаты из неё останутся в списке.") },
-        confirmButton = {
-            TextButton(onClick = {
-                onDismiss()
-                onConfirm()
-            }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
+    ConfirmAlertDialog(
+        onDismiss = onDismiss,
+        title = "Удалить папку «${folder.title}»?",
+        text = "Чаты из неё останутся в списке.",
+        confirmLabel = "Удалить",
+        onConfirm = onConfirm,
+        danger = true,
     )
 }
 
@@ -142,15 +136,7 @@ private fun FolderTickRow(
             modifier = Modifier.weight(1f),
         )
         Spacer(Modifier.width(Spacing.m))
-        Box(
-            Modifier
-                .size(24.dp)
-                .clip(CircleShape)
-                .then(if (checked) Modifier.background(cs.primary) else Modifier.border(1.5.dp, cs.outline, CircleShape)),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (checked) Icon(AppIcons.Delivered, contentDescription = null, tint = cs.onPrimary, modifier = Modifier.size(16.dp))
-        }
+        SelectionCircle(checked = checked)
     }
 }
 
@@ -174,7 +160,7 @@ internal fun FoldersSheet(
                 color = cs.onSurfaceVariant,
                 modifier = Modifier.padding(start = Spacing.xl, end = Spacing.xl, top = Spacing.xs, bottom = Spacing.s),
             )
-            val movable = folders.filterNot { it.isAll }
+            val movable = remember(folders) { folders.filterNot { it.isAll } }
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = Spacing.xl, vertical = Spacing.s),
                 verticalAlignment = Alignment.CenterVertically,
@@ -184,8 +170,7 @@ internal fun FoldersSheet(
                 Text("Все", style = MaterialTheme.typography.bodyLarge)
             }
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                items(movable, key = { it.id }) { f ->
-                    val i = movable.indexOf(f)
+                itemsIndexed(movable, key = { _, f -> f.id }, contentType = { _, _ -> "folder" }) { i, f ->
                     Row(
                         Modifier.fillMaxWidth().clickableRow { onOpen(f) }.padding(start = Spacing.xl, end = Spacing.s),
                         verticalAlignment = Alignment.CenterVertically,
@@ -228,11 +213,15 @@ internal fun FolderEditorSheet(
     onDismiss: () -> Unit,
 ) {
     var title by remember { mutableStateOf(folder.title) }
-    var picked by remember { mutableStateOf(folder.include) }
+    var picked by remember { mutableStateOf(folder.include.toSet()) }
     var filter by remember { mutableStateOf("") }
     var confirmDelete by remember { mutableStateOf(false) }
     if (confirmDelete && onDelete != null) DeleteFolderDialog(folder, onDelete) { confirmDelete = false }
-    val shown = chats.filter { filter.isBlank() || it.title.contains(filter.trim(), ignoreCase = true) }
+    val shown =
+        remember(chats, filter) {
+            val q = filter.trim()
+            if (q.isEmpty()) chats else chats.filter { it.title.contains(q, ignoreCase = true) }
+        }
     AppSheet(onDismiss) {
         Column(
             Modifier.padding(horizontal = Spacing.l).padding(bottom = Spacing.l),
@@ -260,12 +249,17 @@ internal fun FolderEditorSheet(
             }
             PillTextField(filter, { filter = it }, "Чаты: ${picked.size} · поиск", Modifier.fillMaxWidth())
             LazyColumn(Modifier.heightIn(max = 300.dp).clip(RoundedCornerShape(Radius.medium))) {
-                items(shown, key = { it.id }) { c ->
-                    PickPersonRow(c.title, avatarOf(c), null, c.id in picked) { on -> picked = if (on) picked + c.id else picked - c.id }
+                items(shown, key = { it.id }, contentType = { "chat-pick" }) { c ->
+                    FolderPickChatRow(
+                        chat = c,
+                        avatarOf = avatarOf,
+                        isSelectedProvider = { c.id in picked },
+                        onToggle = { id, on -> picked = if (on) picked + id else picked - id },
+                    )
                 }
             }
             Button(
-                onClick = { onSave(title.trim(), picked) },
+                onClick = { onSave(title.trim(), picked.toList()) },
                 enabled = title.isNotBlank(),
                 modifier = Modifier.fillMaxWidth().height(52.dp),
             ) { Text(if (onDelete == null) "Создать папку" else "Сохранить") }
@@ -276,4 +270,16 @@ internal fun FolderEditorSheet(
             }
         }
     }
+}
+
+@Composable
+private fun FolderPickChatRow(
+    chat: Chat,
+    avatarOf: (Chat) -> String?,
+    isSelectedProvider: () -> Boolean,
+    onToggle: (Long, Boolean) -> Unit,
+) {
+    // Selection state read occurs inside the leaf scope so toggling one chat doesn't invalidate all rows.
+    val isSelected = isSelectedProvider()
+    PickPersonRow(chat.title, avatarOf(chat), null, isSelected) { on -> onToggle(chat.id, on) }
 }

@@ -133,10 +133,25 @@ class PrefsTest {
         val prefs = Prefs(InMemoryStorage())
         prefs.sendOnEnter = true
         prefs.quickReaction = "❤"
+        prefs.spreadsheetUrl = "https://example.com/custom.xlsx"
 
         prefs.clear()
 
         assertTrue(prefs.sendOnEnter)
         assertEquals("❤", prefs.quickReaction)
+        assertEquals("https://example.com/custom.xlsx", prefs.spreadsheetUrl)
+    }
+
+    @Test
+    fun spreadsheetUrlDefaultsToBlankAndPersistsConfiguredSetting() {
+        val storage = InMemoryStorage()
+        val prefs = Prefs(storage)
+        assertEquals("", prefs.spreadsheetUrl)
+
+        prefs.spreadsheetUrl = "  https://docs.google.com/spreadsheets/d/abc123/edit#gid=5  "
+        assertEquals("https://docs.google.com/spreadsheets/d/abc123/edit#gid=5", Prefs(storage).spreadsheetUrl)
+
+        prefs.spreadsheetUrl = ""
+        assertEquals("", Prefs(storage).spreadsheetUrl)
     }
 }

@@ -61,8 +61,8 @@ jobs:
       - name: Check code style (ktlint)
         run: ./gradlew :composeApp:ktlintCheck --no-daemon --stacktrace
 
-      - name: Run unit tests
-        run: ./gradlew :composeApp:desktopTest --no-daemon --stacktrace
+      - name: Run desktop and Android unit tests
+        run: ./gradlew :composeApp:desktopTest :composeApp:testDebugUnitTest --continue --no-daemon --stacktrace
 
       - name: Upload reports (ktlint + tests)
         if: ${{ failure() }}

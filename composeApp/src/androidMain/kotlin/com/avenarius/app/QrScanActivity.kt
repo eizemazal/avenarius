@@ -1,6 +1,7 @@
 package com.avenarius.app
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -86,7 +87,8 @@ class QrScanActivity : ComponentActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    @OptIn(ExperimentalGetImage::class)
+    @androidx.annotation.OptIn(ExperimentalGetImage::class)
+    @SuppressLint("UnsafeOptInUsageError")
     private fun analyze(
         scanner: com.google.mlkit.vision.barcode.BarcodeScanner,
         proxy: ImageProxy,

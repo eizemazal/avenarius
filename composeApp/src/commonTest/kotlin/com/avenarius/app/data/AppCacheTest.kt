@@ -59,10 +59,31 @@ class AppCacheTest {
         val storage = InMemoryStorage()
         val cache = AppCache(storage)
         cache.saveSession(session())
-        storage.map["cache_session"] = "{not json at all"
+        assertNull(storage.map["cache_session"], "session snapshot must live in blob storage, not SharedPreferences")
+        storage.blobs["cache_session"] = "{not json at all"
 
         assertNull(cache.loadSession(100L))
-        assertNull(storage.map["cache_session"], "an unreadable snapshot should be discarded")
+        assertNull(storage.blobs["cache_session"], "an unreadable blob snapshot should be discarded")
+
+        // Legacy SharedPreferences fallback also migrates valid data and drops corrupt entries
+        storage.map["cache_session"] = "{not json at all"
+        assertNull(cache.loadSession(100L))
+        assertNull(storage.map["cache_session"], "an unreadable legacy snapshot should be discarded")
+    }
+
+    @Test
+    fun legacyKeyValueSessionMigratesToBlobStorageOnLoad() {
+        val storage = InMemoryStorage()
+        val raw =
+            kotlinx.serialization.json.Json
+                .encodeToString(CachedSession.serializer(), session(100L))
+        storage.map["cache_session"] = raw
+
+        val cache = AppCache(storage)
+        val loaded = cache.loadSession(100L)
+        assertEquals("Аня", loaded?.chats?.single()?.title)
+        assertNull(storage.map["cache_session"], "legacy key/value entry is removed after migration")
+        assertTrue(storage.blobs.containsKey("cache_session"), "migrated session is persisted as a blob")
     }
 
     @Test

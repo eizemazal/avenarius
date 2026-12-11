@@ -1,12 +1,9 @@
 package com.avenarius.app.ui
 
-import android.content.Context
 import android.content.Intent
-import android.os.Handler
-import android.os.Looper
-import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.avenarius.app.Session
+import com.avenarius.app.util.sanitizeFileName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,7 +23,7 @@ actual fun shareMediaToOtherApps(
     mime: String,
 ) {
     val context = Session.appContext
-    val safeName = fileName.replace('/', '_').replace('\\', '_').ifBlank { "file" }
+    val safeName = sanitizeFileName(fileName)
     shareScope.launch {
         runCatching {
             val dir = File(context.cacheDir, "shared").apply { mkdirs() }
@@ -52,7 +49,7 @@ actual fun shareMediaToOtherApps(
                 }
             context.startActivity(chooser)
         }.onFailure {
-            mainToast(context, "Не удалось поделиться файлом")
+            showMainThreadToast(context, "Не удалось поделиться файлом")
         }
     }
 }
@@ -66,14 +63,5 @@ actual fun shareText(text: String) {
         }
     runCatching {
         context.startActivity(Intent.createChooser(send, "Поделиться").apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) })
-    }
-}
-
-private fun mainToast(
-    context: Context,
-    message: String,
-) {
-    Handler(Looper.getMainLooper()).post {
-        Toast.makeText(context, message, Toast.LENGTH_LONG).show()
     }
 }

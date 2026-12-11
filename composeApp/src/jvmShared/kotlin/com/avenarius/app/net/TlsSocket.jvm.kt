@@ -8,17 +8,27 @@ import java.net.InetSocketAddress
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
-actual class TlsSocket actual constructor(
+actual class TlsSocket internal constructor(
     private val host: String,
     private val port: Int,
-) {
+    private val createSslSocket: () -> SSLSocket,
+) : RawSocket {
+    actual constructor(
+        host: String,
+        port: Int,
+    ) : this(
+        host = host,
+        port = port,
+        createSslSocket = { SSLSocketFactory.getDefault().createSocket() as SSLSocket },
+    )
+
     private var socket: SSLSocket? = null
     private var input: DataInputStream? = null
     private var output: OutputStream? = null
 
-    actual suspend fun connect() =
+    actual override suspend fun connect() =
         withContext(Dispatchers.IO) {
-            val s = SSLSocketFactory.getDefault().createSocket() as SSLSocket
+            val s = createSslSocket()
             try {
                 // Bounded connect + handshake: without a timeout an unreachable host keeps
                 // the login spinner going for the OS TCP timeout (~2 min).
@@ -37,23 +47,23 @@ actual class TlsSocket actual constructor(
             output = s.outputStream
         }
 
-    actual suspend fun write(bytes: ByteArray) =
+    actual override suspend fun write(bytes: ByteArray) =
         withContext(Dispatchers.IO) {
             val o = output ?: error("socket not connected")
             o.write(bytes)
             o.flush()
         }
 
-    actual suspend fun readFully(buffer: ByteArray) =
+    actual override suspend fun readFully(buffer: ByteArray) =
         withContext(Dispatchers.IO) {
             (input ?: error("socket not connected")).readFully(buffer)
         }
 
-    actual fun close() {
+    actual override fun close() {
         runCatching { socket?.close() }
     }
 
-    private companion object {
+    internal companion object {
         const val CONNECT_TIMEOUT_MS = 15_000
         const val HANDSHAKE_TIMEOUT_MS = 20_000
     }

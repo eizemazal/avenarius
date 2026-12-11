@@ -2,10 +2,15 @@ package com.avenarius.app.net
 
 import coil3.ImageLoader
 import coil3.PlatformContext
+import coil3.decode.DataSource
+import coil3.decode.ImageSource
+import coil3.fetch.Fetcher
+import coil3.fetch.SourceFetchResult
 import coil3.request.ErrorResult
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import kotlinx.coroutines.runBlocking
+import okio.Buffer
 import java.io.File
 import java.net.URI
 import java.util.zip.ZipEntry
@@ -17,7 +22,32 @@ import kotlin.test.assertTrue
 
 /** The demo's bundled images load through Coil from the URIs the demo hands out. */
 class DemoImagesTest {
-    private val loader = ImageLoader(PlatformContext.INSTANCE)
+    private val loader =
+        ImageLoader
+            .Builder(PlatformContext.INSTANCE)
+            .components {
+                add(
+                    Fetcher.Factory<coil3.Uri> { data, options, _ ->
+                        Fetcher {
+                            val bytes =
+                                URI
+                                    .create(data.toString())
+                                    .toURL()
+                                    .openStream()
+                                    .use { it.readBytes() }
+                            SourceFetchResult(
+                                source =
+                                    ImageSource(
+                                        source = Buffer().write(bytes),
+                                        fileSystem = options.fileSystem,
+                                    ),
+                                mimeType = null,
+                                dataSource = DataSource.DISK,
+                            )
+                        }
+                    },
+                )
+            }.build()
 
     private fun load(uri: String) =
         runBlocking { loader.execute(ImageRequest.Builder(PlatformContext.INSTANCE).data(uri).build()) }

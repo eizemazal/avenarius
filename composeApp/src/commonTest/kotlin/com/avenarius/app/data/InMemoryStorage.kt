@@ -29,7 +29,18 @@ internal class InMemoryStorage : AppStorage {
         blobs.remove(name)
     }
 
+    override fun deleteBlobs(prefix: String) {
+        blobs.keys.removeAll { it.startsWith(prefix) }
+    }
+
     override fun deleteAllBlobs() = blobs.clear()
 
-    override fun blobsSizeBytes(): Long = blobs.values.sumOf { it.encodeToByteArray().size.toLong() }
+    override fun blobSizeBytes(name: String): Long = blobs[name]?.utf8ByteLength() ?: 0L
+
+    override fun blobsSizeBytes(prefix: String): Long =
+        blobs.entries
+            .filter { it.key.startsWith(prefix) }
+            .sumOf { it.value.utf8ByteLength() }
+
+    override fun blobsSizeBytes(): Long = blobs.values.sumOf { it.utf8ByteLength() }
 }

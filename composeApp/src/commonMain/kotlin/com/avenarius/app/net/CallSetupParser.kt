@@ -23,19 +23,6 @@ internal fun parseInternalCallerParams(
 ): CallSetup {
     val p = Json.parseToJsonElement(raw).jsonObject
     val idObj = p["id"]?.jsonObject
-    val iceServers =
-        buildList {
-            p["turn"]?.jsonObject?.let { t ->
-                add(
-                    IceServer(
-                        urls = t.stringList("urls"),
-                        username = t["username"]?.jsonPrimitive?.contentOrNull,
-                        credential = t["credential"]?.jsonPrimitive?.contentOrNull,
-                    ),
-                )
-            }
-            p["stun"]?.jsonObject?.let { s -> add(IceServer(urls = s.stringList("urls"))) }
-        }
     return CallSetup(
         conversationId = p["conversationId"]?.jsonPrimitive?.contentOrNull ?: conversationId,
         internalId =
@@ -47,9 +34,16 @@ internal fun parseInternalCallerParams(
         externalId = idObj?.get("external")?.jsonPrimitive?.contentOrNull ?: "",
         wsEndpoint = p["endpoint"]?.jsonPrimitive?.contentOrNull ?: "",
         wtEndpoint = p["wtEndpoint"]?.jsonPrimitive?.contentOrNull,
-        iceServers = iceServers,
+        iceServers = parseCallIceServers(p),
     )
 }
+
+internal fun parseCallIceServers(params: JsonObject): List<IceServer> =
+    listOf("turn", "stun").mapNotNull { kind ->
+        val server = params[kind] as? JsonObject ?: return@mapNotNull null
+        val urls = server.stringList("urls").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        IceServer(urls, server["username"]?.jsonPrimitive?.contentOrNull, server["credential"]?.jsonPrimitive?.contentOrNull)
+    }
 
 private fun JsonObject.stringList(key: String): List<String> =
     this[key]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()

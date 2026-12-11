@@ -32,7 +32,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -41,7 +40,6 @@ import com.avenarius.app.ui.AppLinks
 import com.avenarius.app.ui.PasswordRestore
 import com.avenarius.app.ui.RestoreStep
 import com.avenarius.app.ui.components.ErrorText
-import com.avenarius.app.ui.components.SmallSpinner
 import com.avenarius.app.ui.components.openUriSafely
 import com.avenarius.app.ui.nowMillis
 import com.avenarius.app.ui.plural
@@ -126,13 +124,7 @@ internal fun LoginScreen(
         )
         ErrorText(error)
         if (error != null) LoginHelpLink()
-        Button(
-            onClick = { onSubmit(phone) },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) SmallSpinner() else Text("Получить код")
-        }
+        BusySubmitButton(label = "Получить код", busy = busy) { onSubmit(phone) }
     }
 }
 
@@ -160,13 +152,7 @@ internal fun CodeScreen(
         )
         ErrorText(error)
         if (error != null) LoginHelpLink(anchor = "sms-code")
-        Button(
-            onClick = { onSubmit(code) },
-            enabled = !busy && code.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) SmallSpinner() else Text("Войти")
-        }
+        BusySubmitButton(label = "Войти", busy = busy, enabled = code.isNotEmpty()) { onSubmit(code) }
     }
 }
 
@@ -179,33 +165,19 @@ internal fun PasswordScreen(
     onSubmit: (String) -> Unit,
     onForgotPassword: () -> Unit = {},
 ) {
-    var password by remember { mutableStateOf("") }
     CenteredForm {
         Text("Пароль для входа", style = MaterialTheme.typography.headlineMedium)
         Text(
             "Для входа на новом устройстве введите пароль, заданный в настройках Max (Безопасность → Пароль для входа).",
             style = MaterialTheme.typography.bodyMedium,
         )
-        if (!hint.isNullOrBlank()) {
-            Text("Подсказка: $hint", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        OutlinedTextField(
-            value = password,
-            onValueChange = { password = it },
-            label = { Text("Пароль") },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-            modifier = Modifier.fillMaxWidth(),
+        ExistingPasswordCheckForm(
+            hint = hint,
+            submitLabel = "Войти",
+            busy = busy,
+            error = error,
+            onSubmit = onSubmit,
         )
-        ErrorText(error)
-        Button(
-            onClick = { onSubmit(password) },
-            enabled = !busy && password.isNotEmpty(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) SmallSpinner() else Text("Войти")
-        }
         // As in the official client: recovery goes through the linked e-mail; without one
         // the password can't be restored at all, so point to the guide instead.
         if (!email.isNullOrBlank()) {
@@ -244,8 +216,23 @@ internal fun RestorePasswordScreen(
             Text("Восстановление пароля", style = MaterialTheme.typography.headlineMedium)
             when (restore.step) {
                 RestoreStep.EMAIL_CODE -> RestoreCodeStep(restore, busy, error, onSubmitCode, onResendCode)
-                RestoreStep.NEW_PASSWORD -> RestorePasswordStep(busy, error, onSubmitPassword)
-                RestoreStep.HINT -> RestoreHintStep(busy, error, onSubmitHint)
+                RestoreStep.NEW_PASSWORD ->
+                    NewPasswordFieldsForm(
+                        heading = "Придумайте новый пароль",
+                        headingStyle = MaterialTheme.typography.titleMedium,
+                        busy = busy,
+                        error = error,
+                        onSubmit = onSubmitPassword,
+                    )
+                RestoreStep.HINT ->
+                    PasswordHintForm(
+                        headingStyle = MaterialTheme.typography.titleMedium,
+                        blankButtonLabel = "Пропустить и войти",
+                        filledButtonLabel = "Сохранить и войти",
+                        busy = busy,
+                        error = error,
+                        onSubmit = onSubmitHint,
+                    )
             }
         }
     }
@@ -259,7 +246,6 @@ private fun RestoreCodeStep(
     onSubmit: (String) -> Unit,
     onResend: () -> Unit,
 ) {
-    var code by remember { mutableStateOf("") }
     // Seconds until "send again" unlocks, ticking down once a second.
     var secondsLeft by remember(restore.resendAtMs) { mutableStateOf(0L) }
     LaunchedEffect(restore.resendAtMs) {
@@ -269,82 +255,16 @@ private fun RestoreCodeStep(
             delay(1000)
         }
     }
-    Text("Какой код пришёл на почту?", style = MaterialTheme.typography.titleMedium)
-    Text("Проверьте почту ${restore.email}", style = MaterialTheme.typography.bodyMedium)
-    OutlinedTextField(
-        value = code,
-        onValueChange = { v -> code = v.filter { it.isLetterOrDigit() }.let { f -> restore.codeLength?.let { f.take(it) } ?: f } },
-        label = { Text("Код") },
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-        modifier = Modifier.fillMaxWidth(),
+    EmailVerificationCodeForm(
+        email = restore.email,
+        headingStyle = MaterialTheme.typography.titleMedium,
+        busy = busy,
+        error = error,
+        maxLength = restore.codeLength,
+        onSubmit = onSubmit,
     )
-    ErrorText(error)
-    Button(onClick = { onSubmit(code) }, enabled = !busy && code.isNotEmpty(), modifier = Modifier.fillMaxWidth()) {
-        if (busy) SmallSpinner() else Text("Продолжить")
-    }
     TextButton(onClick = onResend, enabled = !busy && secondsLeft == 0L) {
         Text(if (secondsLeft > 0) "Получить новый код можно через $secondsLeft с" else "Получить новый код")
-    }
-}
-
-@Composable
-private fun RestorePasswordStep(
-    busy: Boolean,
-    error: String?,
-    onSubmit: (String, String) -> Unit,
-) {
-    var password by remember { mutableStateOf("") }
-    var repeat by remember { mutableStateOf("") }
-    Text("Придумайте новый пароль", style = MaterialTheme.typography.titleMedium)
-    OutlinedTextField(
-        value = password,
-        onValueChange = { password = it },
-        label = { Text("Пароль") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        modifier = Modifier.fillMaxWidth(),
-    )
-    OutlinedTextField(
-        value = repeat,
-        onValueChange = { repeat = it },
-        label = { Text("Повторите пароль") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        isError = repeat.isNotEmpty() && repeat != password,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    ErrorText(error)
-    Button(
-        onClick = { onSubmit(password, repeat) },
-        enabled = !busy && password.isNotEmpty() && repeat.isNotEmpty(),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        if (busy) SmallSpinner() else Text("Продолжить")
-    }
-}
-
-@Composable
-private fun RestoreHintStep(
-    busy: Boolean,
-    error: String?,
-    onSubmit: (String) -> Unit,
-) {
-    var hint by remember { mutableStateOf("") }
-    Text("Подсказка (необязательно)", style = MaterialTheme.typography.titleMedium)
-    Text("Она поможет вспомнить пароль. Подсказка не должна совпадать с паролем.", style = MaterialTheme.typography.bodyMedium)
-    OutlinedTextField(
-        value = hint,
-        onValueChange = { hint = it },
-        label = { Text("Введите подсказку") },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
-    ErrorText(error)
-    Button(onClick = { onSubmit(hint) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-        if (busy) SmallSpinner() else Text(if (hint.isBlank()) "Пропустить и войти" else "Сохранить и войти")
     }
 }
 
@@ -445,12 +365,6 @@ internal fun RegisterScreen(
         )
         ErrorText(error)
         if (error != null) LoginHelpLink()
-        Button(
-            onClick = { onSubmit(name) },
-            enabled = !busy && name.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy) SmallSpinner() else Text("Создать аккаунт")
-        }
+        BusySubmitButton(label = "Создать аккаунт", busy = busy, enabled = name.isNotBlank()) { onSubmit(name) }
     }
 }

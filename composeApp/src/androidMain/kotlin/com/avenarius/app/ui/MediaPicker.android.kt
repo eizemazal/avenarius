@@ -296,10 +296,13 @@ private fun querySize(
         if (c.moveToFirst() && column >= 0 && !c.isNull(column)) c.getLong(column) else -1L
     } ?: -1L
 
-private fun queryDisplayName(
+internal fun queryDisplayName(
     resolver: ContentResolver,
     uri: Uri,
 ): String? =
-    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-        if (c.moveToFirst()) c.getString(c.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)) else null
-    }
+    runCatching {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            val column = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (c.moveToFirst() && column >= 0 && !c.isNull(column)) c.getString(column) else null
+        }
+    }.getOrNull()

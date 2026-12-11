@@ -4,8 +4,6 @@ import com.avenarius.app.model.Account
 import com.avenarius.app.model.Chat
 import com.avenarius.app.model.UserInfo
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 
 /**
  * The last known session state, written after every sync and read back at startup
@@ -41,44 +39,40 @@ data class CachedSession(
 class AppCache(
     private val storage: AppStorage,
 ) {
-    // Unknown keys are ignored so a snapshot written by an older build still loads
-    // after a model gains a field.
-    private val json =
-        Json {
-            ignoreUnknownKeys = true
-            encodeDefaults = false
-        }
-
     /** The cached session for [userId], or null if there is none (or it is another account's). */
     fun loadSession(userId: Long): CachedSession? {
-        val raw = storage.getString(KEY_SESSION) ?: return null
-        val parsed = runCatching { json.decodeFromString<CachedSession>(raw) }.getOrNull()
-        if (parsed == null) {
-            // Unreadable (corrupt, or written by an incompatible build) — drop it.
-            storage.putString(KEY_SESSION, null)
-            return null
+        val blobRaw = storage.readBlob(BLOB_SESSION)
+        if (blobRaw != null) {
+            return storage.decodeBlobOrDelete<CachedSession>(BLOB_SESSION, blobRaw)?.takeIf { it.userId == userId }
         }
-        return parsed.takeIf { it.userId == userId }
+        // One-time migration from legacy SharedPreferences / properties storage.
+        val legacyRaw = storage.getString(KEY_SESSION) ?: return null
+        storage.putString(KEY_SESSION, null)
+        val parsed = runCatching { CacheJson.decodeFromString<CachedSession>(legacyRaw) }.getOrNull() ?: return null
+        if (parsed.userId == userId) {
+            runCatching { storage.writeBlob(BLOB_SESSION, legacyRaw) }
+            return parsed
+        }
+        return null
     }
 
     fun saveSession(session: CachedSession) {
-        runCatching { storage.putString(KEY_SESSION, json.encodeToString(session)) }
+        storage.writeJsonBlob(BLOB_SESSION, session)
+        runCatching {
+            if (storage.getString(KEY_SESSION) != null) {
+                storage.putString(KEY_SESSION, null)
+            }
+        }
     }
 
     // --- drafts -------------------------------------------------------------
 
     /** Every saved draft, keyed by chat id. */
-    fun drafts(): Map<Long, String> {
-        val raw = storage.getString(KEY_DRAFTS) ?: return emptyMap()
-        return runCatching { json.decodeFromString<Map<Long, String>>(raw) }.getOrDefault(emptyMap())
-    }
+    fun drafts(): Map<Long, String> = storage.readLongStringMap(KEY_DRAFTS)
 
     /** Replaces the whole draft set (blank drafts are dropped rather than stored). */
     fun saveDrafts(drafts: Map<Long, String>) {
-        val kept = drafts.filterValues { it.isNotBlank() }
-        runCatching {
-            storage.putString(KEY_DRAFTS, if (kept.isEmpty()) null else json.encodeToString(kept))
-        }
+        storage.writeLongStringMap(KEY_DRAFTS, drafts.filterValues { it.isNotBlank() })
     }
 
     // --- downloaded files ---------------------------------------------------
@@ -87,24 +81,50 @@ class AppCache(
      * Where previously-downloaded file attachments ended up, as fileId -> platform
      * reference. Lets a message offer "open" instead of "download" across restarts.
      */
-    fun downloadedFiles(): Map<Long, String> {
-        val raw = storage.getString(KEY_DOWNLOADS) ?: return emptyMap()
-        return runCatching { json.decodeFromString<Map<Long, String>>(raw) }.getOrDefault(emptyMap())
-    }
+    fun downloadedFiles(): Map<Long, String> = storage.readLongStringMap(KEY_DOWNLOADS)
 
     fun saveDownloadedFiles(refs: Map<Long, String>) {
-        runCatching {
-            storage.putString(KEY_DOWNLOADS, if (refs.isEmpty()) null else json.encodeToString(refs))
+        storage.writeLongStringMap(KEY_DOWNLOADS, refs)
+    }
+
+    @Serializable
+    private data class PinnedContactsSnapshot(
+        val userId: Long,
+        val contacts: List<UserInfo> = emptyList(),
+    )
+
+    // --- locally pinned contacts (saved when MAX server temporarily limits OP_CONTACT_UPDATE) ---
+
+    fun loadPinnedContacts(userId: Long): List<UserInfo> =
+        storage
+            .readJsonBlobOrDelete<PinnedContactsSnapshot>(BLOB_PINNED_CONTACTS)
+            ?.takeIf { it.userId == userId }
+            ?.contacts
+            .orEmpty()
+
+    fun savePinnedContacts(
+        userId: Long,
+        contacts: List<UserInfo>,
+    ) {
+        if (contacts.isEmpty()) {
+            storage.deleteBlob(BLOB_PINNED_CONTACTS)
+        } else {
+            storage.writeJsonBlob(BLOB_PINNED_CONTACTS, PinnedContactsSnapshot(userId = userId, contacts = contacts))
         }
     }
 
     // --- clearing -----------------------------------------------------------
 
-    /** Drops the cached conversation snapshot. Keeps drafts (unsent user content). */
-    fun clearCache() = storage.putString(KEY_SESSION, null)
+    /** Drops the cached conversation snapshot. Keeps drafts and locally pinned contacts (user content). */
+    fun clearCache() {
+        storage.deleteBlob(BLOB_SESSION)
+        storage.putString(KEY_SESSION, null)
+    }
 
-    /** Drops everything this cache owns, drafts included. Used on logout. */
+    /** Drops everything this cache owns, drafts and pinned contacts included. Used on logout. */
     fun clearAll() {
+        storage.deleteBlob(BLOB_SESSION)
+        storage.deleteBlob(BLOB_PINNED_CONTACTS)
         storage.putString(KEY_SESSION, null)
         storage.putString(KEY_DRAFTS, null)
         storage.putString(KEY_DOWNLOADS, null)
@@ -112,20 +132,16 @@ class AppCache(
 
     /**
      * Approximate size of the cached data, in bytes — the encoded length of what
-     * this cache stores. The underlying store's own on-disk overhead isn't
-     * included, so treat it as an indication rather than a disk measurement.
+     * this cache stores, computed without allocating intermediate UTF-8 byte arrays.
      */
     fun sizeBytes(): Long =
-        listOf(KEY_SESSION, KEY_DRAFTS, KEY_DOWNLOADS)
-            .sumOf { key ->
-                storage
-                    .getString(key)
-                    ?.encodeToByteArray()
-                    ?.size
-                    ?.toLong() ?: 0L
-            }
+        storage.blobSizeBytes(BLOB_SESSION) +
+            listOf(KEY_SESSION, KEY_DRAFTS, KEY_DOWNLOADS)
+                .sumOf { key -> storage.getString(key)?.utf8ByteLength() ?: 0L }
 
     private companion object {
+        const val BLOB_SESSION = "cache_session"
+        const val BLOB_PINNED_CONTACTS = "pinned_contacts"
         const val KEY_SESSION = "cache_session"
         const val KEY_DRAFTS = "chat_drafts"
         const val KEY_DOWNLOADS = "downloaded_files"

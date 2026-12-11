@@ -2,12 +2,15 @@ package com.avenarius.app.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import com.avenarius.app.resources.Res
 import com.avenarius.app.resources.add
 import com.avenarius.app.resources.alternate_email
 import com.avenarius.app.resources.arrow_back
 import com.avenarius.app.resources.arrow_downward
 import com.avenarius.app.resources.attach_file
+import com.avenarius.app.resources.backspace
 import com.avenarius.app.resources.bar_chart
 import com.avenarius.app.resources.block
 import com.avenarius.app.resources.bookmark_filled
@@ -44,6 +47,7 @@ import com.avenarius.app.resources.group_filled
 import com.avenarius.app.resources.image_filled
 import com.avenarius.app.resources.info
 import com.avenarius.app.resources.keep_off
+import com.avenarius.app.resources.keyboard
 import com.avenarius.app.resources.keyboard_arrow_down
 import com.avenarius.app.resources.keyboard_arrow_up
 import com.avenarius.app.resources.keyboard_return
@@ -85,8 +89,12 @@ import com.avenarius.app.resources.videocam
 import com.avenarius.app.resources.videocam_off
 import com.avenarius.app.resources.visibility
 import com.avenarius.app.resources.visibility_off
+import com.avenarius.app.resources.volume_down
+import com.avenarius.app.resources.volume_up
 import com.avenarius.app.resources.zoom_in
-import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.DrawableResource
+import org.jetbrains.compose.resources.vectorResource
+import kotlin.concurrent.Volatile
 
 /**
  * Material Symbols (Rounded) icons, downloaded as SVGs under composeResources/drawable and
@@ -98,117 +106,134 @@ import org.jetbrains.compose.resources.painterResource
  * and desktop.
  */
 object AppIcons {
-    val Back: Painter @Composable get() = painterResource(Res.drawable.arrow_back)
-    val More: Painter @Composable get() = painterResource(Res.drawable.more_vert)
-    val Send: Painter @Composable get() = painterResource(Res.drawable.send)
+    @Volatile
+    private var vectorCache: Map<DrawableResource, ImageVector> = emptyMap()
+
+    @Composable
+    private fun cachedIcon(resource: DrawableResource): Painter {
+        val vector =
+            vectorCache[resource]
+                ?: vectorResource(resource).also { decoded ->
+                    vectorCache = vectorCache + (resource to decoded)
+                }
+        return rememberVectorPainter(vector)
+    }
+
+    val Back: Painter @Composable get() = cachedIcon(Res.drawable.arrow_back)
+    val More: Painter @Composable get() = cachedIcon(Res.drawable.more_vert)
+    val Send: Painter @Composable get() = cachedIcon(Res.drawable.send)
 
     /** Re-send a message whose attachments failed to upload. */
-    val Retry: Painter @Composable get() = painterResource(Res.drawable.refresh)
-    val Close: Painter @Composable get() = painterResource(Res.drawable.close)
-    val Edit: Painter @Composable get() = painterResource(Res.drawable.edit)
-    val Play: Painter @Composable get() = painterResource(Res.drawable.play_arrow)
+    val Retry: Painter @Composable get() = cachedIcon(Res.drawable.refresh)
+    val Close: Painter @Composable get() = cachedIcon(Res.drawable.close)
+    val Edit: Painter @Composable get() = cachedIcon(Res.drawable.edit)
+    val Play: Painter @Composable get() = cachedIcon(Res.drawable.play_arrow)
 
     /** Stop playing a voice message. */
-    val Pause: Painter @Composable get() = painterResource(Res.drawable.pause)
-    val Attach: Painter @Composable get() = painterResource(Res.drawable.attach_file)
+    val Pause: Painter @Composable get() = cachedIcon(Res.drawable.pause)
+    val Attach: Painter @Composable get() = cachedIcon(Res.drawable.attach_file)
+    val Keyboard: Painter @Composable get() = cachedIcon(Res.drawable.keyboard)
+    val Backspace: Painter @Composable get() = cachedIcon(Res.drawable.backspace)
 
     /** Record a voice message. */
-    val Mic: Painter @Composable get() = painterResource(Res.drawable.mic)
+    val Mic: Painter @Composable get() = cachedIcon(Res.drawable.mic)
 
     /** Record a round video message. */
-    val VideoNote: Painter @Composable get() = painterResource(Res.drawable.video_chat)
+    val VideoNote: Painter @Composable get() = cachedIcon(Res.drawable.video_chat)
 
     /** Open an already-downloaded file in another app. */
-    val Open: Painter @Composable get() = painterResource(Res.drawable.open_in_new)
-    val Search: Painter @Composable get() = painterResource(Res.drawable.search)
+    val Open: Painter @Composable get() = cachedIcon(Res.drawable.open_in_new)
+    val Search: Painter @Composable get() = cachedIcon(Res.drawable.search)
 
     // Message context-menu actions.
-    val Reply: Painter @Composable get() = painterResource(Res.drawable.reply)
-    val Copy: Painter @Composable get() = painterResource(Res.drawable.content_copy)
-    val Forward: Painter @Composable get() = painterResource(Res.drawable.forward)
-    val Delete: Painter @Composable get() = painterResource(Res.drawable.delete)
+    val Reply: Painter @Composable get() = cachedIcon(Res.drawable.reply)
+    val Copy: Painter @Composable get() = cachedIcon(Res.drawable.content_copy)
+    val Forward: Painter @Composable get() = cachedIcon(Res.drawable.forward)
+    val Delete: Painter @Composable get() = cachedIcon(Res.drawable.delete)
 
     // Expand/collapse the extra row of reactions.
-    val Expand: Painter @Composable get() = painterResource(Res.drawable.expand_content)
-    val Collapse: Painter @Composable get() = painterResource(Res.drawable.collapse_content)
+    val Expand: Painter @Composable get() = cachedIcon(Res.drawable.expand_content)
+    val Collapse: Painter @Composable get() = cachedIcon(Res.drawable.collapse_content)
 
     // Message delivery state: single check = delivered, double check = read.
-    val Delivered: Painter @Composable get() = painterResource(Res.drawable.check)
-    val Read: Painter @Composable get() = painterResource(Res.drawable.done_all)
+    val Delivered: Painter @Composable get() = cachedIcon(Res.drawable.check)
+    val Read: Painter @Composable get() = cachedIcon(Res.drawable.done_all)
 
     // Bottom navigation tabs.
-    val Chats: Painter @Composable get() = painterResource(Res.drawable.chat)
-    val Contacts: Painter @Composable get() = painterResource(Res.drawable.group)
-    val Settings: Painter @Composable get() = painterResource(Res.drawable.settings)
+    val Chats: Painter @Composable get() = cachedIcon(Res.drawable.chat)
+    val Contacts: Painter @Composable get() = cachedIcon(Res.drawable.group)
+    val Settings: Painter @Composable get() = cachedIcon(Res.drawable.settings)
 
     // Filled variants for the selected tab, per Material 3 navigation-bar guidance.
-    val ChatsSelected: Painter @Composable get() = painterResource(Res.drawable.chat_filled)
-    val ContactsSelected: Painter @Composable get() = painterResource(Res.drawable.group_filled)
-    val SettingsSelected: Painter @Composable get() = painterResource(Res.drawable.settings_filled)
+    val ChatsSelected: Painter @Composable get() = cachedIcon(Res.drawable.chat_filled)
+    val ContactsSelected: Painter @Composable get() = cachedIcon(Res.drawable.group_filled)
+    val SettingsSelected: Painter @Composable get() = cachedIcon(Res.drawable.settings_filled)
 
     /** Muted chat marker in the chat list. */
-    val Muted: Painter @Composable get() = painterResource(Res.drawable.notifications_off)
-    val Unmuted: Painter @Composable get() = painterResource(Res.drawable.notifications)
-    val Pin: Painter @Composable get() = painterResource(Res.drawable.push_pin)
+    val Muted: Painter @Composable get() = cachedIcon(Res.drawable.notifications_off)
+    val Unmuted: Painter @Composable get() = cachedIcon(Res.drawable.notifications)
+    val Pin: Painter @Composable get() = cachedIcon(Res.drawable.push_pin)
 
     // Settings rows (filled, drawn white on a colored tile).
-    val QrScan: Painter @Composable get() = painterResource(Res.drawable.qr_code_scanner)
-    val Lock: Painter @Composable get() = painterResource(Res.drawable.lock)
-    val Clean: Painter @Composable get() = painterResource(Res.drawable.cleaning_services)
-    val Info: Painter @Composable get() = painterResource(Res.drawable.info)
-    val Logout: Painter @Composable get() = painterResource(Res.drawable.logout)
-    val HideOnline: Painter @Composable get() = painterResource(Res.drawable.visibility_off)
+    val QrScan: Painter @Composable get() = cachedIcon(Res.drawable.qr_code_scanner)
+    val Lock: Painter @Composable get() = cachedIcon(Res.drawable.lock)
+    val Clean: Painter @Composable get() = cachedIcon(Res.drawable.cleaning_services)
+    val Info: Painter @Composable get() = cachedIcon(Res.drawable.info)
+    val Logout: Painter @Composable get() = cachedIcon(Res.drawable.logout)
+    val HideOnline: Painter @Composable get() = cachedIcon(Res.drawable.visibility_off)
 
     // Calls: chat-header buttons and in-call controls.
     // Jump-to-latest button in the chat.
-    val ScrollDown: Painter @Composable get() = painterResource(Res.drawable.arrow_downward)
-    val Call: Painter @Composable get() = painterResource(Res.drawable.call)
-    val VideoCall: Painter @Composable get() = painterResource(Res.drawable.video_chat)
-    val CallEnd: Painter @Composable get() = painterResource(Res.drawable.call_end)
-    val MicOff: Painter @Composable get() = painterResource(Res.drawable.mic_off)
-    val Video: Painter @Composable get() = painterResource(Res.drawable.videocam)
-    val VideoOff: Painter @Composable get() = painterResource(Res.drawable.videocam_off)
-    val SwitchCamera: Painter @Composable get() = painterResource(Res.drawable.cameraswitch)
+    val ScrollDown: Painter @Composable get() = cachedIcon(Res.drawable.arrow_downward)
+    val Call: Painter @Composable get() = cachedIcon(Res.drawable.call)
+    val VideoCall: Painter @Composable get() = cachedIcon(Res.drawable.video_chat)
+    val CallEnd: Painter @Composable get() = cachedIcon(Res.drawable.call_end)
+    val MicOff: Painter @Composable get() = cachedIcon(Res.drawable.mic_off)
+    val Video: Painter @Composable get() = cachedIcon(Res.drawable.videocam)
+    val VideoOff: Painter @Composable get() = cachedIcon(Res.drawable.videocam_off)
+    val SwitchCamera: Painter @Composable get() = cachedIcon(Res.drawable.cameraswitch)
+    val SpeakerOn: Painter @Composable get() = cachedIcon(Res.drawable.volume_up)
+    val SpeakerOff: Painter @Composable get() = cachedIcon(Res.drawable.volume_down)
 
     // Redesign additions.
-    val Add: Painter @Composable get() = painterResource(Res.drawable.add)
-    val PersonAdd: Painter @Composable get() = painterResource(Res.drawable.person_add)
-    val GroupAdd: Painter @Composable get() = painterResource(Res.drawable.group_add)
-    val Link: Painter @Composable get() = painterResource(Res.drawable.link)
-    val Share: Painter @Composable get() = painterResource(Res.drawable.share)
-    val ArrowDown: Painter @Composable get() = painterResource(Res.drawable.keyboard_arrow_down)
-    val ArrowUp: Painter @Composable get() = painterResource(Res.drawable.keyboard_arrow_up)
-    val Emoji: Painter @Composable get() = painterResource(Res.drawable.mood)
-    val MarkRead: Painter @Composable get() = painterResource(Res.drawable.mark_chat_read)
-    val MarkUnread: Painter @Composable get() = painterResource(Res.drawable.mark_chat_unread)
-    val Location: Painter @Composable get() = painterResource(Res.drawable.location_on)
-    val Poll: Painter @Composable get() = painterResource(Res.drawable.bar_chart)
-    val Block: Painter @Composable get() = painterResource(Res.drawable.block)
-    val Devices: Painter @Composable get() = painterResource(Res.drawable.devices_filled)
-    val Palette: Painter @Composable get() = painterResource(Res.drawable.palette_filled)
-    val Shield: Painter @Composable get() = painterResource(Res.drawable.shield_filled)
-    val Channel: Painter @Composable get() = painterResource(Res.drawable.campaign_filled)
-    val Person: Painter @Composable get() = painterResource(Res.drawable.person_filled)
-    val Username: Painter @Composable get() = painterResource(Res.drawable.alternate_email)
-    val Clock: Painter @Composable get() = painterResource(Res.drawable.schedule)
-    val Unpin: Painter @Composable get() = painterResource(Res.drawable.keep_off)
-    val Download: Painter @Composable get() = painterResource(Res.drawable.download)
-    val DarkMode: Painter @Composable get() = painterResource(Res.drawable.dark_mode)
-    val LightMode: Painter @Composable get() = painterResource(Res.drawable.light_mode)
-    val AutoMode: Painter @Composable get() = painterResource(Res.drawable.brightness_auto)
-    val ChevronRight: Painter @Composable get() = painterResource(Res.drawable.chevron_right)
-    val Visibility: Painter @Composable get() = painterResource(Res.drawable.visibility)
-    val Bookmark: Painter @Composable get() = painterResource(Res.drawable.bookmark_filled)
-    val Image: Painter @Composable get() = painterResource(Res.drawable.image_filled)
-    val Camera: Painter @Composable get() = painterResource(Res.drawable.photo_camera_filled)
-    val Document: Painter @Composable get() = painterResource(Res.drawable.description_filled)
-    val Folder: Painter @Composable get() = painterResource(Res.drawable.folder)
-    val Storage: Painter @Composable get() = painterResource(Res.drawable.database)
-    val FontSize: Painter @Composable get() = painterResource(Res.drawable.format_size)
-    val Zoom: Painter @Composable get() = painterResource(Res.drawable.zoom_in)
-    val Verified: Painter @Composable get() = painterResource(Res.drawable.verified_filled)
-    val CheckCircle: Painter @Composable get() = painterResource(Res.drawable.check_circle_filled)
-    val Enter: Painter @Composable get() = painterResource(Res.drawable.keyboard_return)
-    val Heart: Painter @Composable get() = painterResource(Res.drawable.favorite_filled)
-    val Bot: Painter @Composable get() = painterResource(Res.drawable.smart_toy_filled)
+    val Add: Painter @Composable get() = cachedIcon(Res.drawable.add)
+    val PersonAdd: Painter @Composable get() = cachedIcon(Res.drawable.person_add)
+    val GroupAdd: Painter @Composable get() = cachedIcon(Res.drawable.group_add)
+    val Link: Painter @Composable get() = cachedIcon(Res.drawable.link)
+    val Share: Painter @Composable get() = cachedIcon(Res.drawable.share)
+    val ArrowDown: Painter @Composable get() = cachedIcon(Res.drawable.keyboard_arrow_down)
+    val ArrowUp: Painter @Composable get() = cachedIcon(Res.drawable.keyboard_arrow_up)
+    val Emoji: Painter @Composable get() = cachedIcon(Res.drawable.mood)
+    val MarkRead: Painter @Composable get() = cachedIcon(Res.drawable.mark_chat_read)
+    val MarkUnread: Painter @Composable get() = cachedIcon(Res.drawable.mark_chat_unread)
+    val Location: Painter @Composable get() = cachedIcon(Res.drawable.location_on)
+    val Poll: Painter @Composable get() = cachedIcon(Res.drawable.bar_chart)
+    val Block: Painter @Composable get() = cachedIcon(Res.drawable.block)
+    val Devices: Painter @Composable get() = cachedIcon(Res.drawable.devices_filled)
+    val Palette: Painter @Composable get() = cachedIcon(Res.drawable.palette_filled)
+    val Shield: Painter @Composable get() = cachedIcon(Res.drawable.shield_filled)
+    val Channel: Painter @Composable get() = cachedIcon(Res.drawable.campaign_filled)
+    val Person: Painter @Composable get() = cachedIcon(Res.drawable.person_filled)
+    val Username: Painter @Composable get() = cachedIcon(Res.drawable.alternate_email)
+    val Clock: Painter @Composable get() = cachedIcon(Res.drawable.schedule)
+    val Unpin: Painter @Composable get() = cachedIcon(Res.drawable.keep_off)
+    val Download: Painter @Composable get() = cachedIcon(Res.drawable.download)
+    val DarkMode: Painter @Composable get() = cachedIcon(Res.drawable.dark_mode)
+    val LightMode: Painter @Composable get() = cachedIcon(Res.drawable.light_mode)
+    val AutoMode: Painter @Composable get() = cachedIcon(Res.drawable.brightness_auto)
+    val ChevronRight: Painter @Composable get() = cachedIcon(Res.drawable.chevron_right)
+    val Visibility: Painter @Composable get() = cachedIcon(Res.drawable.visibility)
+    val Bookmark: Painter @Composable get() = cachedIcon(Res.drawable.bookmark_filled)
+    val Image: Painter @Composable get() = cachedIcon(Res.drawable.image_filled)
+    val Camera: Painter @Composable get() = cachedIcon(Res.drawable.photo_camera_filled)
+    val Document: Painter @Composable get() = cachedIcon(Res.drawable.description_filled)
+    val Folder: Painter @Composable get() = cachedIcon(Res.drawable.folder)
+    val Storage: Painter @Composable get() = cachedIcon(Res.drawable.database)
+    val FontSize: Painter @Composable get() = cachedIcon(Res.drawable.format_size)
+    val Zoom: Painter @Composable get() = cachedIcon(Res.drawable.zoom_in)
+    val Verified: Painter @Composable get() = cachedIcon(Res.drawable.verified_filled)
+    val CheckCircle: Painter @Composable get() = cachedIcon(Res.drawable.check_circle_filled)
+    val Enter: Painter @Composable get() = cachedIcon(Res.drawable.keyboard_return)
+    val Heart: Painter @Composable get() = cachedIcon(Res.drawable.favorite_filled)
+    val Bot: Painter @Composable get() = cachedIcon(Res.drawable.smart_toy_filled)
 }

@@ -5,11 +5,21 @@ import androidx.lifecycle.viewModelScope
 import com.avenarius.app.data.AppCache
 import com.avenarius.app.data.CachedSession
 import com.avenarius.app.data.MessageCache
+import com.avenarius.app.data.PlatformSpreadsheetFetcher
 import com.avenarius.app.data.Prefs
 import com.avenarius.app.data.RatePrompt
+import com.avenarius.app.data.SpreadsheetAuthRequiredException
+import com.avenarius.app.data.SpreadsheetCache
+import com.avenarius.app.data.SpreadsheetContactEntry
+import com.avenarius.app.data.SpreadsheetFetcher
+import com.avenarius.app.data.SpreadsheetSnapshot
+import com.avenarius.app.data.mergeGidCsvIntoSheets
+import com.avenarius.app.data.parseGoogleSpreadsheetGid
+import com.avenarius.app.data.parseSpreadsheetBytes
+import com.avenarius.app.data.resolveGoogleSpreadsheetGidCsvUrl
+import com.avenarius.app.data.resolveSpreadsheetExportUrls
 import com.avenarius.app.model.Account
 import com.avenarius.app.model.BotButton
-import com.avenarius.app.model.CallState
 import com.avenarius.app.model.CallStatus
 import com.avenarius.app.model.Chat
 import com.avenarius.app.model.ChatFolder
@@ -22,51 +32,43 @@ import com.avenarius.app.model.MediaType
 import com.avenarius.app.model.Message
 import com.avenarius.app.model.MessageStatus
 import com.avenarius.app.model.OutAttach
-import com.avenarius.app.model.PendingAttach
-import com.avenarius.app.model.PickedKind
 import com.avenarius.app.model.PickedMedia
 import com.avenarius.app.model.Poll
 import com.avenarius.app.model.Reaction
-import com.avenarius.app.model.RecordedVoice
 import com.avenarius.app.model.SearchResult
-import com.avenarius.app.model.Sticker
-import com.avenarius.app.model.StickerShelf
 import com.avenarius.app.model.TextSpan
 import com.avenarius.app.model.UploadState
 import com.avenarius.app.model.UserInfo
+import com.avenarius.app.model.dialogPeerId
 import com.avenarius.app.model.editable
 import com.avenarius.app.model.isSavedMessages
 import com.avenarius.app.model.parseMaxLink
 import com.avenarius.app.model.previewLabel
 import com.avenarius.app.model.remapSpans
 import com.avenarius.app.net.AuthRejectedException
-import com.avenarius.app.net.AuthSessionExpiredException
 import com.avenarius.app.net.BlockedPage
 import com.avenarius.app.net.CallEngine
 import com.avenarius.app.net.CallSession
-import com.avenarius.app.net.CodeResult
-import com.avenarius.app.net.DemoMaxApi
 import com.avenarius.app.net.FoldersUpdate
 import com.avenarius.app.net.FoundUser
 import com.avenarius.app.net.MaxApi
+import com.avenarius.app.net.MaxClient
 import com.avenarius.app.net.MessageHit
-import com.avenarius.app.net.PasswordSetupRequiredException
-import com.avenarius.app.net.Presence
 import com.avenarius.app.net.Privacy
-import com.avenarius.app.net.ProfileSuspendedException
-import com.avenarius.app.net.SessionInfo
 import com.avenarius.app.net.SyncResult
 import com.avenarius.app.net.applying
 import com.avenarius.app.net.applyingOrder
+import com.avenarius.app.net.isMaxProfileLimited
+import com.avenarius.app.net.supportsGroupCalls
 import com.avenarius.app.net.swapping
-import com.avenarius.app.ui.AppLinks.MAX_RECOVERY_DEFAULT
+import com.avenarius.app.ui.components.recordRecentEmoji
 import com.avenarius.app.ui.theme.Accent
 import com.avenarius.app.ui.theme.ThemeMode
 import com.avenarius.app.ui.theme.accentOf
 import com.avenarius.app.ui.theme.prefValue
 import com.avenarius.app.ui.theme.themeModeOf
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -85,404 +87,47 @@ import kotlinx.coroutines.withContext
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-enum class Screen {
-    LOADING,
-    LOGIN,
-    CODE,
-    PASSWORD,
-
-    /** The server requires a login password this account hasn't set (see [CodeResult.PasswordRequiredNotSet]). */
-    LOGIN_RESTRICTED,
-
-    /** "Забыли пароль?" during sign-in: restoring the login password via the recovery e-mail. */
-    PASSWORD_RESTORE,
-    REGISTER,
-    CHATS,
-    CHAT,
-    USER,
-    SHARE_PICK,
-    ABOUT,
-    EDIT_PROFILE,
-    GROUP,
-
-    /** Settings → "Пароль для входа": set up / change / remove the login password (2FA). */
-    TWOFA,
-}
-
-/** Steps of the login-password (2FA) settings flow, as in the official client. */
-enum class TwoFaStep {
-    /** No password yet: explanation + "Установить пароль". */
-    INTRO,
-
-    /** "Придумайте пароль" + repeat. */
-    PASSWORD,
-
-    /** "Подсказка (необязательно)". */
-    HINT,
-
-    /** "Укажите почту для восстановления пароля" / skip. */
-    EMAIL,
-
-    /** "Какой код пришёл на почту?" */
-    EMAIL_CODE,
-
-    /** "Вы установили пароль". */
-    DONE_SET,
-
-    /** Password exists: confirm it before managing. */
-    CHECK,
-
-    /** "Изменить пароль" / "Отключить пароль". */
-    MANAGE,
-
-    /** "Вы отключили пароль". */
-    DONE_REMOVED,
-}
-
-/** UI state of the 2FA settings flow ([Screen.TWOFA]). */
-data class TwoFaFlow(
-    val step: TwoFaStep,
-    /** Whether a password is currently set (null while unknown). */
-    val enabled: Boolean?,
-    val hint: String? = null,
-    /** Linked recovery e-mail (masked), if any. */
-    val email: String? = null,
-    /** E-mail a verification code was just sent to. */
-    val pendingEmail: String? = null,
-    /** True when changing an existing password rather than setting the first one. */
-    val changing: Boolean = false,
-    /**
-     * Error/refusal text for the current step. Kept here, not in the global `error`,
-     * so a background reconnect (which clears `error` on success) can't wipe it while
-     * the user is still reading it.
-     */
-    val notice: String? = null,
-)
-
-/** Screens that exist only with a live session (i.e. everything past the login steps). */
-fun Screen.isSignedIn(): Boolean =
-    when (this) {
-        Screen.LOADING, Screen.LOGIN, Screen.CODE, Screen.PASSWORD, Screen.PASSWORD_RESTORE, Screen.LOGIN_RESTRICTED,
-        Screen.REGISTER,
-        -> false
-        else -> true
-    }
-
-/** Bottom-navigation tabs on the main (CHATS) screen. */
-enum class Tab { CHATS, CONTACTS, SETTINGS }
-
-/** Steps of restoring a forgotten login password at sign-in, as in the official client. */
-enum class RestoreStep { EMAIL_CODE, NEW_PASSWORD, HINT }
-
-/** UI state of [Screen.PASSWORD_RESTORE]. */
-data class PasswordRestore(
-    val step: RestoreStep,
-    /** Masked recovery e-mail the code went to. */
-    val email: String,
-    val codeLength: Int? = null,
-    /** Epoch ms from which another code may be requested. */
-    val resendAtMs: Long = 0L,
-)
-
-/**
- * The "печатает…" line for [chatId], or null when nobody is typing there right now.
- * Dialogs need no name; groups name one or two typists and count beyond that, as the
- * official client does.
- */
-fun AppState.typingText(
-    chatId: Long?,
-    names: Map<Long, String>,
-): String? {
-    if (chatId == null) return null
-    val now = nowMillis()
-    val users = typing[chatId]?.filterValues { it > now }?.keys.orEmpty()
-    if (users.isEmpty()) return null
-    val isDialog = chats.firstOrNull { it.id == chatId }?.isDialog ?: true
-    if (isDialog) return "печатает…"
-    val labels = users.map { names[it] ?: "Кто-то" }
-    return when (labels.size) {
-        1 -> "${labels[0]} печатает…"
-        2 -> "${labels[0]}, ${labels[1]} печатают…"
-        else -> "${labels.size} ${plural(labels.size, "участник", "участника", "участников")} печатают…"
-    }
-}
-
-/** The info pages' attachment tabs, and the attach types each asks CHAT_MEDIA for. */
-enum class MediaKind(
-    val label: String,
-    val types: List<String>,
-    val matches: (Message) -> Boolean,
-) {
-    MEDIA("Медиа", listOf("PHOTO", "VIDEO"), { it.media.isNotEmpty() }),
-    FILES("Файлы", listOf("FILE"), { it.files.isNotEmpty() }),
-    LINKS("Ссылки", listOf("SHARE"), { it.linkPreview != null }),
-    VOICE("Голосовые", listOf("AUDIO"), { it.voice != null }),
-}
-
-/** One info-page tab of a chat's attachments, newest first, and where its loading stands. */
-data class ChatMedia(
-    val chatId: Long,
-    val kind: MediaKind,
-    val items: List<Message> = emptyList(),
-    val loading: Boolean = true,
-    /** Nothing older left to load. */
-    val end: Boolean = false,
-    /** The oldest message the server returned (matching the tab or not): the next page starts there. */
-    val anchor: String? = null,
-    /** Every id the server returned so far, to tell a page that brought nothing new. */
-    val seen: Set<String> = emptySet(),
-    val pages: Int = 0,
-)
-
-/** Full-screen media viewer overlay state. */
-sealed interface MediaViewer {
-    /** The downloadable/shareable URL of the currently shown media (null while loading). */
-    val url: String?
-        get() = null
-
-    /** The message this media came from, if any (enables "forward"); null for avatars. */
-    val source: Message?
-        get() = null
-
-    /** True for video (affects the suggested filename/mime on download/share). */
-    val isVideo: Boolean
-        get() = false
-
-    data object Loading : MediaViewer
-
-    data class Image(
-        override val url: String,
-        override val source: Message? = null,
-        /** The photos the viewer swipes through (this one included); empty for a lone image. */
-        val gallery: List<Image> = emptyList(),
-    ) : MediaViewer
-
-    data class Video(
-        override val url: String,
-        override val source: Message? = null,
-    ) : MediaViewer {
-        override val isVideo = true
-    }
-}
-
-data class AppState(
-    val screen: Screen = Screen.LOADING,
-    val busy: Boolean = false,
-    val error: String? = null,
-    val account: Account? = null,
-    val chats: List<Chat> = emptyList(),
-    val currentChat: Chat? = null,
-    val messages: List<Message> = emptyList(),
-    val codeLength: Int = 6,
-    /** True while a pull-to-refresh re-sync of the chat list is in flight. */
-    val refreshing: Boolean = false,
-    /** userId -> display name, for avatars and sender labels. */
-    val contacts: Map<Long, String> = emptyMap(),
-    /** Unread count of the open chat at the moment it was opened (for the divider). */
-    val openUnreadCount: Int = 0,
-    /** True while older messages are being loaded (scroll-up pagination). */
-    val loadingOlder: Boolean = false,
-    /** True once the top of the chat history has been reached. */
-    val noMoreOlder: Boolean = false,
-    /** True while the app is transparently re-establishing a dropped connection. */
-    val reconnecting: Boolean = false,
-    /** Non-null when a full-screen image/video viewer is open. */
-    val mediaViewer: MediaViewer? = null,
-    /** Optional server-provided hint shown on the password screen. */
-    val passwordHint: String? = null,
-    /** Masked recovery e-mail for the password step (tells the user recovery is possible). */
-    val passwordEmail: String? = null,
-    /** The forgotten-password flow while [Screen.PASSWORD_RESTORE] is open. */
-    val restore: PasswordRestore? = null,
-    /** The server's own words when it demanded a login password (shown on [Screen.LOGIN_RESTRICTED]). */
-    val loginRestrictedDetail: String? = null,
-    /** True when the restriction is a suspended profile (recovery, not the password dead end). */
-    val loginSuspended: Boolean = false,
-    /** Profile-recovery web URL for the restricted-login screen (server's `recovery-url`, or default). */
-    val recoveryUrl: String = "",
-    /** The login-password settings flow while [Screen.TWOFA] is open. */
-    val twoFa: TwoFaFlow? = null,
-    /** Selected bottom-nav tab on the main screen. */
-    val tab: Tab = Tab.CHATS,
-    /** Full contact list for the Contacts tab. */
-    val contactsList: List<UserInfo> = emptyList(),
-    /** Ids of users currently online (for the green presence dot). */
-    val onlineUsers: Set<Long> = emptySet(),
-    /** Last-seen info per user, for the chat header ("был(а) в сети в 08:15"). */
-    val presence: Map<Long, Presence> = emptyMap(),
-    /** Account privacy settings; null until the first sync (and in demo mode). */
-    val privacy: Privacy? = null,
-    /** Who is typing where: chatId → (userId → epoch-ms until which the hint is valid). */
-    val typing: Map<Long, Map<Long, Long>> = emptyMap(),
-    /** The user whose profile page is open (Screen.USER). */
-    val viewingUser: UserInfo? = null,
-    /** The group whose info page is open (Screen.GROUP). */
-    val viewingGroup: Chat? = null,
-    /** Members of [viewingGroup], resolved with names/avatars. */
-    val groupMemberList: List<UserInfo> = emptyList(),
-    /** True while [groupMemberList] is loading. */
-    val groupMembersLoading: Boolean = false,
-    /** Live results while searching by name in the new-chat dialog. */
-    val searchResults: List<SearchResult> = emptyList(),
-    val searching: Boolean = false,
-    /** The message currently being replied to (shown as a banner above the input). */
-    val replyingTo: Message? = null,
-    /** True while a picked photo/video is being uploaded and sent. */
-    val sendingAttachment: Boolean = false,
-    /** Media shared in from another app, awaiting a chat pick (Screen.SHARE_PICK). */
-    val sharePending: List<PickedMedia> = emptyList(),
-    /** Media to pre-stage in the chat that's just been opened (e.g. from a share). */
-    val stagedMedia: List<PickedMedia> = emptyList(),
-    /** Resolved info for group senders who aren't in our contacts (name + avatar). */
-    val groupMembers: Map<Long, UserInfo> = emptyMap(),
-    /** Selected app theme (System/Dark/Light). */
-    val theme: ThemeMode = ThemeMode.SYSTEM,
-    /** How many chats may be pinned (server config); null = no limit known. */
-    val pinLimit: Int? = null,
-    /** Polls may be sent in 1:1 dialogs (server config). */
-    val pollsInDialogs: Boolean = false,
-    /** Appearance settings, persisted like [theme]. */
-    val accent: Accent = Accent.BLUE,
-    val uiScale: Float = 1f,
-    val fontScale: Float = 1f,
-    /** The chat background preset (an index into WALLPAPERS). */
-    val wallpaper: Int = 1,
-    /** A message awaiting a chat pick to forward it (Screen.SHARE_PICK). */
-    val forwarding: List<Message> = emptyList(),
-    /** "Отправка по вводу": Enter sends instead of breaking the line. */
-    val sendOnEnter: Boolean = false,
-    /** The emoji a double tap on a message reacts with; null = off. */
-    val quickReaction: String? = null,
-    /** The server's reaction picker; empty until the first sync (the UI then uses its own). */
-    val reactionsMenu: List<String> = emptyList(),
-    /** Signed-in devices for the "Устройства" sheet; null until loaded. */
-    val sessions: List<SessionInfo>? = null,
-    /** True in the offline Google Play review "demo account" session. */
-    val demoMode: Boolean = false,
-    /** Show the "rate the app" card on the chat list (see [AppViewModel.rateNow]). */
-    val showRatePrompt: Boolean = false,
-    /** Transient message shown as a snackbar (e.g. "web login confirmed"). */
-    val notice: String? = null,
-    /**
-     * The message whose "who read this" sheet is open, if any. The sheet is a chat
-     * overlay keyed by message id, so it survives the live read-mark pushes.
-     */
-    val readingMessageId: String? = null,
-    /** Per-user read marks (userId → ms) for the open sheet's chat, live-updated. */
-    val readMarks: Map<Long, Long> = emptyMap(),
-    /** True while the read marks for a freshly opened sheet are being refreshed. */
-    val readMarksLoading: Boolean = false,
-    /**
-     * A URL the app couldn't handle itself and wants opened in a browser. The UI
-     * consumes it and calls [consumedExternalLink].
-     */
-    val openExternally: String? = null,
-    /** The saved unsent text of the chat being opened (restored into the input). */
-    val draft: String = "",
-    /** Saved unsent text per chat id, previewed in the chat list ("Черновик: …"). */
-    val drafts: Map<Long, String> = emptyMap(),
-    /** fileId -> platform reference, for attachments already saved to the device. */
-    val downloadedFiles: Map<Long, String> = emptyMap(),
-    /** File attachments being fetched right now, as fileId -> fraction done (0..1). */
-    val downloadingFiles: Map<Long, Float> = emptyMap(),
-    /** Size of the cached conversation data (snapshot, drafts, message history). */
-    val dataCacheBytes: Long = 0,
-    /** Size of Coil's on-disk thumbnail cache — usually the bulk of it. */
-    val imageCacheBytes: Long = 0,
-    /**
-     * Messages created locally whose attachments are still uploading, keyed by chat.
-     *
-     * Kept out of [messages] on purpose: that list is cleared whenever a chat is
-     * left or opened, which would drop an in-flight send from view while it was
-     * still running. These survive navigation and reappear with the chat.
-     */
-    val pendingSends: Map<Long, List<Message>> = emptyMap(),
-    /** False until the first successful sync of this launch (drives the status bar text). */
-    val syncedOnce: Boolean = false,
-    /** The voice message playing right now, if any. */
-    val playingVoice: PlayingVoice? = null,
-    /** The round video message playing right now, if any. */
-    val playingVideoNote: PlayingVideoNote? = null,
-    /** The in-progress voice/video call (ringing, dialing, or active), or null. */
-    val call: CallState? = null,
-    /** The open info page's attachment tab. */
-    val infoMedia: ChatMedia? = null,
-    /** The chat being opened should start with its in-chat search showing (the info page's «Найти»). */
-    val searchOnOpen: Boolean = false,
-    /** The info page whose «Найти» showed the open chat: back from the chat returns there. */
-    val searchBackTo: Screen? = null,
-    /** That «Найти» opened the chat itself (it was not open under the page): back closes it too. */
-    val searchOpenedChat: Boolean = false,
-    /** Marker for the next page of the chat-list search's public results; null: no more. */
-    val searchMarker: Long? = null,
-    /** The chat-list search's «СООБЩЕНИЯ»: one hit per chat. */
-    val messageHits: List<MessageHit> = emptyList(),
-    /** The server's hits for the open chat's in-chat search. */
-    val chatSearchHits: List<Message> = emptyList(),
-    /** A message of the open chat to scroll to and flash once it is loaded (a search hit). */
-    val jumpTo: String? = null,
-    /** The message whose «Реакции» sheet is open, if any. */
-    val reactionsMessageId: String? = null,
-    /** Who reacted with what in that sheet (emoji → user ids); null while loading. */
-    val reactedBy: Map<String, List<Long>>? = null,
-    /** Bot buttons whose press is on its way to the server. */
-    val pressingButtons: Set<BotButton> = emptySet(),
-    /** Settings → Безопасность → Чёрный список; null while loading. */
-    val blockedUsers: List<UserInfo>? = null,
-    /** The account's server-side chat folders, in their order («Все» included); empty = none (or not loaded). */
-    val folders: List<ChatFolder> = emptyList(),
-    /** The server's folder order as it sent it: system folders that come as an id alone are kept, so a reorder sends them back. */
-    val folderOrder: List<String> = emptyList(),
-    /** The sticker panel's sets and recents, loaded once a session; null until then. */
-    val stickerShelf: StickerShelf? = null,
-    /** Stickers fetched so far, by id. */
-    val stickers: Map<Long, Sticker> = emptyMap(),
-) {
-    /**
-     * The open chat's messages with its still-sending bubbles merged in.
-     *
-     * Ordered by time, not appended: a bubble that failed a while ago belongs where
-     * it was written, so anything sent since shows up below it rather than above.
-     */
-    val visibleMessages: List<Message>
-        get() {
-            val pending = currentChat?.let { pendingSends[it.id] }.orEmpty()
-            return if (pending.isEmpty()) messages else (messages + pending).sortedBy { it.time }
-        }
-}
-
 /**
  * Holds all app state and drives the [MaxClient]. Lives in commonMain, so the
  * exact same logic runs on Android and on desktop.
  */
 class AppViewModel(
-    private val prefs: Prefs,
+    internal val prefs: Prefs,
     // The client is app-scoped (shared with the background service), so the
     // ViewModel must NOT create or tear it down — it's injected.
     realClient: MaxApi,
-    private val cache: AppCache = AppCache(prefs.storage),
-    private val messageCache: MessageCache = MessageCache(prefs.storage),
+    internal val cache: AppCache = AppCache(prefs.storage),
+    internal val messageCache: MessageCache = MessageCache(prefs.storage),
     /** Pause before re-sending a recording the server wasn't ready for; 0 in tests. */
-    private val voiceSendRetryDelayMs: Long = VOICE_SEND_RETRY_DELAY_MS,
+    internal val voiceSendRetryDelayMs: Long = VOICE_SEND_RETRY_DELAY_MS,
     /** The audio player. Substituted in tests, which must not touch the real one. */
-    private val voicePlayer: VoicePlayback = VoiceAudio,
+    internal val voicePlayer: VoicePlayback = VoiceAudio,
     /**
      * Orchestrates voice/video calls (STAGE 1 + STAGE 2 + WebRTC). App-scoped on
      * Android (shared with the background service so an inbound call rings without
      * the Activity); the default is for desktop and tests.
      */
-    private val callSession: CallSession = CallSession(realClient, ::nowMillis),
+    internal val callSession: CallSession = CallSession(realClient, ::nowMillis),
+    /** Background dispatcher for disk/JSON cache operations; overridden in unit tests. */
+    internal val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    /** Spreadsheet downloader; defaults to live platform fetcher in production, null in fake-API tests. */
+    internal val spreadsheetFetcher: SpreadsheetFetcher? = if (realClient is MaxClient) PlatformSpreadsheetFetcher else null,
+    private val groupCallsAvailable: Boolean = supportsGroupCalls,
 ) : ViewModel() {
     // Swappable: the demo login (Google Play review account) replaces this with an
     // offline [DemoMaxApi] so it never touches the real servers. [originalClient] is
     // the real one, restored on logout.
-    private val originalClient: MaxApi = realClient
-    private var client: MaxApi = realClient
+    internal val originalClient: MaxApi = realClient
+    internal var client: MaxApi = realClient
+    internal val spreadsheetCache = SpreadsheetCache(prefs.storage)
+    internal var spreadsheetJob: Job? = null
+    internal var spreadsheetContactImportJob: Job? = null
 
     /** The live media engine, for the call screen's video renderers. */
     fun currentCallEngine(): CallEngine? = callSession.engine
 
-    private val _state =
+    @Suppress("ktlint:standard:backing-property-naming", "ktlint:standard:property-naming")
+    internal val _state =
         MutableStateFlow(
             AppState(
                 theme = themeModeOf(prefs.theme),
@@ -492,15 +137,27 @@ class AppViewModel(
                 sendOnEnter = prefs.sendOnEnter,
                 quickReaction = prefs.quickReaction,
                 wallpaper = prefs.chatWallpaper,
+                recentEmojis = prefs.recentEmojis,
+                spreadsheetUrl = prefs.spreadsheetUrl,
             ),
         )
 
     /** Who qualifies for the rating card; persisted per install. */
-    private val ratePrompt = RatePrompt(prefs.storage)
-    private var ratePromptShownThisSession = false
-    private var lastCallEndAt = 0L
-    private var lastReconnectAt = 0L
+    internal val ratePrompt = RatePrompt(prefs.storage)
+    internal var ratePromptShownThisSession = false
+    internal var lastCallEndAt = 0L
+    internal var lastReconnectAt = 0L
     val state: StateFlow<AppState> = _state.asStateFlow()
+
+    // High-frequency transient playback and download progress live outside AppState so
+    // 100ms audio ticks and download progress steps never re-trigger AppState observers.
+    @Suppress("ktlint:standard:backing-property-naming", "ktlint:standard:property-naming")
+    internal val _playingVoice = MutableStateFlow<PlayingVoice?>(null)
+    val playingVoice: StateFlow<PlayingVoice?> = _playingVoice.asStateFlow()
+
+    @Suppress("ktlint:standard:backing-property-naming", "ktlint:standard:property-naming")
+    internal val _downloadingFiles = MutableStateFlow<Map<Long, Float>>(emptyMap())
+    val downloadingFiles: StateFlow<Map<Long, Float>> = _downloadingFiles.asStateFlow()
 
     /** Persists and applies the selected app theme. */
     fun setTheme(mode: ThemeMode) {
@@ -523,6 +180,214 @@ class AppViewModel(
         _state.update { it.copy(fontScale = prefs.fontScale) }
     }
 
+    /** Updates the Google Spreadsheet / XLSX / CSV URL in Settings and triggers a sync. */
+    fun setSpreadsheetUrl(url: String) {
+        val trimmed = url.trim()
+        val previous = prefs.spreadsheetUrl
+        prefs.spreadsheetUrl = trimmed
+        if (trimmed != previous) {
+            prefs.spreadsheetFallbackUri = null
+        }
+        _state.update {
+            it.copy(
+                spreadsheetUrl = trimmed,
+                spreadsheetError = null,
+                spreadsheetNeedsAuth = false,
+            )
+        }
+        if (trimmed.isEmpty()) {
+            spreadsheetJob?.cancel()
+            _state.update { it.copy(spreadsheet = null, spreadsheetLoading = false) }
+            viewModelScope.launch(ioDispatcher) { spreadsheetCache.clear() }
+        } else {
+            refreshSpreadsheet(silent = false)
+        }
+    }
+
+    /** Silently re-syncs the configured Google Spreadsheet when the cached snapshot is stale or its URL changed. */
+    internal fun refreshSpreadsheetIfStale() {
+        if (spreadsheetFetcher == null) return
+        val s = _state.value
+        if (s.demoMode || s.spreadsheetLoading || s.spreadsheetNeedsAuth || s.spreadsheetUrl.isBlank()) return
+        val current = s.spreadsheet
+        val urlChanged = current != null && current.sourceUrl != s.spreadsheetUrl.trim()
+        val stale = current == null || urlChanged || (nowMillis() - current.fetchedAt) >= SPREADSHEET_STALE_MS
+        if (stale) {
+            refreshSpreadsheet(silent = true)
+        }
+    }
+
+    /** Downloads and parses the configured spreadsheet so chats can automatically query it. */
+    fun refreshSpreadsheet(silent: Boolean = false) {
+        val url = _state.value.spreadsheetUrl.trim()
+        if (url.isEmpty()) return
+        val exportUrls = resolveSpreadsheetExportUrls(url)
+        if (exportUrls.isEmpty()) {
+            if (!silent) {
+                _state.update {
+                    it.copy(
+                        spreadsheetLoading = false,
+                        spreadsheetNeedsAuth = false,
+                        spreadsheetError = "Укажите корректную ссылку на Google Таблицу или файл",
+                    )
+                }
+            }
+            return
+        }
+        val targetGid = parseGoogleSpreadsheetGid(url)
+        val gidCsvUrl = resolveGoogleSpreadsheetGidCsvUrl(url)
+        val fetcher = spreadsheetFetcher ?: PlatformSpreadsheetFetcher
+        spreadsheetJob?.cancel()
+        spreadsheetJob =
+            viewModelScope.launch {
+                _state.update { it.copy(spreadsheetLoading = true, spreadsheetError = null) }
+                var lastError: Throwable? = null
+                var loadedSheets: List<com.avenarius.app.data.SheetTab>? = null
+                for (candidateUrl in exportUrls) {
+                    try {
+                        val tabs =
+                            withContext(ioDispatcher) {
+                                val bytes = fetcher.fetchBytes(candidateUrl)
+                                val parsed = parseSpreadsheetBytes(bytes)
+                                val isZip =
+                                    bytes.size >= 4 &&
+                                        bytes[0] == 0x50.toByte() &&
+                                        bytes[1] == 0x4B.toByte()
+                                if (isZip && targetGid != null && gidCsvUrl != null && candidateUrl.endsWith("format=xlsx")) {
+                                    val gidCsvTabs =
+                                        runCatching {
+                                            val csvBytes = fetcher.fetchBytes(gidCsvUrl)
+                                            parseSpreadsheetBytes(csvBytes, defaultSheetName = "Лист ($targetGid)")
+                                        }.getOrNull()
+                                    if (!gidCsvTabs.isNullOrEmpty()) {
+                                        mergeGidCsvIntoSheets(parsed, gidCsvTabs, targetGid)
+                                    } else {
+                                        parsed
+                                    }
+                                } else {
+                                    parsed
+                                }
+                            }
+                        if (tabs.isEmpty()) {
+                            throw IllegalStateException("В таблице нет данных")
+                        }
+                        loadedSheets = tabs
+                        break
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: SpreadsheetAuthRequiredException) {
+                        lastError = e
+                        break
+                    } catch (e: Throwable) {
+                        lastError = e
+                    }
+                }
+                if (loadedSheets == null && lastError is SpreadsheetAuthRequiredException) {
+                    val fallbackUri = prefs.spreadsheetFallbackUri
+                    if (!fallbackUri.isNullOrBlank()) {
+                        loadedSheets =
+                            runCatching {
+                                withContext(ioDispatcher) {
+                                    val bytes = fetcher.fetchBytes(fallbackUri)
+                                    parseSpreadsheetBytes(bytes).takeIf { it.isNotEmpty() }
+                                }
+                            }.getOrNull()
+                    }
+                }
+                if (loadedSheets != null) {
+                    val sheetsWord = plural(loadedSheets.size, "лист", "листа", "листов")
+                    persistAndPublishSpreadsheet(
+                        sourceUrl = url,
+                        sheets = loadedSheets,
+                        noticeText = "Таблица загружена: ${loadedSheets.size} $sheetsWord",
+                        keepExistingNotice = silent,
+                    )
+                } else {
+                    val needsAuth = lastError is SpreadsheetAuthRequiredException
+                    _state.update {
+                        it.copy(
+                            spreadsheetLoading = false,
+                            spreadsheetNeedsAuth = needsAuth,
+                            spreadsheetError =
+                                if (silent && !needsAuth && it.spreadsheet != null) {
+                                    null
+                                } else {
+                                    lastError?.message ?: "Не удалось прочитать таблицу"
+                                },
+                        )
+                    }
+                }
+            }
+    }
+
+    /** Parses an imported local/Drive `.xlsx` or `.csv` file and caches it for chat lookup. */
+    fun importSpreadsheetFile(
+        fileName: String,
+        bytes: ByteArray,
+        persistentUri: String? = null,
+    ) {
+        spreadsheetJob?.cancel()
+        if (!persistentUri.isNullOrBlank()) {
+            prefs.spreadsheetFallbackUri = persistentUri
+        }
+        spreadsheetJob =
+            viewModelScope.launch {
+                _state.update { it.copy(spreadsheetLoading = true, spreadsheetError = null) }
+                try {
+                    val defaultTab = fileName.substringBeforeLast('.').ifBlank { "Лист 1" }
+                    val tabs =
+                        withContext(ioDispatcher) {
+                            parseSpreadsheetBytes(bytes, defaultSheetName = defaultTab)
+                        }
+                    if (tabs.isEmpty()) {
+                        throw IllegalStateException("Выбранный файл не содержит строк")
+                    }
+                    val source =
+                        _state.value.spreadsheetUrl.ifBlank {
+                            persistentUri ?: fileName
+                        }
+                    persistAndPublishSpreadsheet(
+                        sourceUrl = source,
+                        sheets = tabs,
+                        noticeText = "Загружен файл: $fileName",
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    _state.update {
+                        it.copy(
+                            spreadsheetLoading = false,
+                            spreadsheetError = e.message ?: "Не удалось прочитать файл таблицы",
+                        )
+                    }
+                }
+            }
+    }
+
+    private suspend fun persistAndPublishSpreadsheet(
+        sourceUrl: String,
+        sheets: List<com.avenarius.app.data.SheetTab>,
+        noticeText: String?,
+        keepExistingNotice: Boolean = false,
+    ) {
+        val snapshot =
+            SpreadsheetSnapshot(
+                sourceUrl = sourceUrl,
+                fetchedAt = nowMillis(),
+                sheets = sheets,
+            )
+        withContext(ioDispatcher) { spreadsheetCache.save(snapshot) }
+        _state.update {
+            it.copy(
+                spreadsheet = snapshot,
+                spreadsheetLoading = false,
+                spreadsheetError = null,
+                spreadsheetNeedsAuth = false,
+                notice = if (keepExistingNotice) it.notice else noticeText,
+            )
+        }
+    }
+
     /**
      * Handles a link the user tapped (in a message) or opened from outside the app.
      *
@@ -531,7 +396,13 @@ class AppViewModel(
      */
     fun openLink(url: String): Boolean {
         when (val link = parseMaxLink(url) ?: return false) {
-            is MaxLink.JoinCall -> _state.update { it.copy(notice = "Групповые звонки по ссылке пока не поддерживаются") }
+            is MaxLink.JoinCall -> {
+                if (groupCallsAvailable) {
+                    startGroupCall(link)
+                } else {
+                    _state.update { it.copy(notice = "Групповые звонки по ссылке пока не поддерживаются") }
+                }
+            }
             is MaxLink.Invite -> openInvite(link)
         }
         return true
@@ -561,6 +432,21 @@ class AppViewModel(
 
     fun acceptCall() = callSession.accept()
 
+    fun startGroupCall(invite: MaxLink.JoinCall? = null) {
+        val reason =
+            when {
+                _state.value.demoMode -> "Звонки недоступны в демо-режиме"
+                !groupCallsAvailable -> "Групповые звонки доступны на Android"
+                callSession.state.value != null -> "Сначала завершите текущий звонок"
+                else -> null
+            }
+        if (reason != null) {
+            showNotice(reason)
+        } else {
+            callSession.enterGroupCall(invite)
+        }
+    }
+
     fun declineCall() = callSession.decline()
 
     fun hangupCall() = callSession.hangup()
@@ -568,6 +454,8 @@ class AppViewModel(
     fun toggleCallMic() = callSession.toggleMic()
 
     fun toggleCallCamera() = callSession.toggleCamera()
+
+    fun toggleCallSpeaker() = callSession.toggleSpeaker()
 
     fun switchCallCamera() = callSession.switchCamera()
 
@@ -578,7 +466,7 @@ class AppViewModel(
      * Opens what an invite points at: a chat we are already in, or one the server
      * lets us join.
      */
-    private fun openInvite(invite: MaxLink.Invite) {
+    internal fun openInvite(invite: MaxLink.Invite) {
         // Already a member? Then this is just a pointer to a chat we have.
         knownChatFor(invite)?.let { chat ->
             openChat(chat)
@@ -639,7 +527,7 @@ class AppViewModel(
      * other forms cover a deployment that wants the whole link. Only if every form is
      * refused does this fail — the caller then falls back to a browser.
      */
-    private suspend fun joinByAnyForm(invite: MaxLink.Invite): Result<Chat?> {
+    internal suspend fun joinByAnyForm(invite: MaxLink.Invite): Result<Chat?> {
         var last: Result<Chat?> = Result.failure(IllegalStateException("Ссылка не найдена"))
         for (form in listOf(invite.token, invite.url, invite.link).distinct()) {
             last = runCatching { client.joinByLink(form) }
@@ -652,24 +540,24 @@ class AppViewModel(
     fun consumedExternalLink() = _state.update { it.copy(openExternally = null) }
 
     /** A chat we already have whose public link points at the same thing as [invite]. */
-    private fun knownChatFor(invite: MaxLink.Invite): Chat? =
+    internal fun knownChatFor(invite: MaxLink.Invite): Chat? =
         _state.value.chats.firstOrNull { chat ->
             val parsed = chat.link?.let { parseMaxLink(it) }
             parsed is MaxLink.Invite && parsed.token == invite.token
         }
 
     // An invite that arrived before the session was up.
-    private var pendingInvite: MaxLink.Invite? = null
+    internal var pendingInvite: MaxLink.Invite? = null
 
     /** Opens the "About" screen. */
     fun openAbout() = _state.update { it.copy(screen = Screen.ABOUT) }
 
     // ------------------------------------------------------------------ login password (2FA)
 
-    private var twoFaTrackId: String? = null
-    private var twoFaPassword: String? = null
-    private var twoFaHint: String? = null
-    private var twoFaEmailVerified = false
+    internal var twoFaTrackId: String? = null
+    internal var twoFaPassword: String? = null
+    internal var twoFaHint: String? = null
+    internal var twoFaEmailVerified = false
 
     /** Opens Settings → "Пароль для входа". Asks the server for the current state first. */
     fun openTwoFa() {
@@ -725,11 +613,11 @@ class AppViewModel(
     fun closeTwoFa() = _state.update { it.copy(screen = Screen.CHATS, tab = Tab.SETTINGS, twoFa = null, error = null) }
 
     /** Moves the flow on; a step change also retires the previous step's notice. */
-    private fun updateTwoFa(block: (TwoFaFlow) -> TwoFaFlow) =
+    internal fun updateTwoFa(block: (TwoFaFlow) -> TwoFaFlow) =
         _state.update { s -> s.copy(twoFa = s.twoFa?.let(block)?.copy(notice = null)) }
 
     /** [launchBusy] for the 2FA flow: failures land in [TwoFaFlow.notice], not the global error. */
-    private fun launchTwoFa(block: suspend () -> Unit) {
+    internal fun launchTwoFa(block: suspend () -> Unit) {
         _state.update { s -> s.copy(busy = true, twoFa = s.twoFa?.copy(notice = null)) }
         viewModelScope.launch {
             try {
@@ -759,7 +647,7 @@ class AppViewModel(
         repeat: String,
     ) {
         if (password != repeat) {
-            _state.update { s -> s.copy(twoFa = s.twoFa?.copy(notice = "Пароли не совпадают, попробуйте ещё раз")) }
+            _state.update { s -> s.copy(twoFa = s.twoFa?.copy(notice = PASSWORD_MISMATCH_ERROR)) }
             return
         }
         launchTwoFa {
@@ -774,9 +662,7 @@ class AppViewModel(
     fun twoFaSubmitHint(hint: String) =
         launchTwoFa {
             val track = twoFaTrackId ?: error("Настройка пароля не начата")
-            val h = hint.trim().ifBlank { null }
-            if (h != null) client.twoFaValidateHint(track, h)
-            twoFaHint = h
+            twoFaHint = validateOptionalHintOnTrack(track, hint).value
             // The official client asks for a recovery e-mail only when none is linked.
             if (_state.value.twoFa?.email == null) {
                 updateTwoFa { it.copy(step = TwoFaStep.EMAIL) }
@@ -804,7 +690,7 @@ class AppViewModel(
             commitTwoFaPassword()
         }
 
-    private suspend fun commitTwoFaPassword() {
+    internal suspend fun commitTwoFaPassword() {
         val track = twoFaTrackId ?: error("Настройка пароля не начата")
         val password = twoFaPassword ?: error("Пароль не задан")
         val changing = _state.value.twoFa?.changing == true
@@ -840,7 +726,7 @@ class AppViewModel(
         }
 
     // Where the profile editor was opened from (our profile page or Settings), to go back there.
-    private var editProfileReturn = Screen.CHATS
+    internal var editProfileReturn = Screen.CHATS
 
     /** Opens the edit-profile screen (for the signed-in user). */
     fun openEditProfile() {
@@ -860,7 +746,7 @@ class AppViewModel(
         }
     }
 
-    private fun AppState.leavingEditProfile() =
+    internal fun AppState.leavingEditProfile() =
         copy(screen = editProfileReturn, viewingUser = viewingUser.takeIf { editProfileReturn == Screen.USER })
 
     /**
@@ -899,17 +785,17 @@ class AppViewModel(
         }
     }
 
-    private var pendingPhone: String? = null
+    internal var pendingPhone: String? = null
 
     // Google Play review "demo account": this phone + code starts an offline session.
-    private var demoPending = false
+    internal var demoPending = false
 
     /**
      * A media send in progress: its items and whatever has uploaded so far. Held
      * here rather than in [AppState] because it owns live content handles; the
      * state only carries what the bubble needs to draw itself.
      */
-    private class OutgoingSend(
+    internal class OutgoingSend(
         val chatId: Long,
         val cid: Long,
         val caption: String,
@@ -929,16 +815,16 @@ class AppViewModel(
      * differ only in which upload they use and how they are drawn, so they share the
      * send, retry and cancel machinery.
      */
-    private class SoloRecording(
+    internal class SoloRecording(
         val content: MediaContent,
         val durationSeconds: Int,
         val isVideoNote: Boolean,
     )
 
     // Retry material for the bubbles in [AppState.pendingSends], keyed by cid.
-    private val outgoing = mutableMapOf<Long, OutgoingSend>()
+    internal val outgoing = mutableMapOf<Long, OutgoingSend>()
 
-    private var lastCid = 0L
+    internal var lastCid = 0L
 
     /**
      * A client id for an outgoing message. Wall-clock millis on its own can repeat —
@@ -946,22 +832,35 @@ class AppViewModel(
      * to deduplicate and we use to match a bubble to its echo — so it only ever
      * moves forward.
      */
-    private fun nextCid(): Long {
+    internal fun nextCid(): Long {
         val now = nowMillis()
         lastCid = if (now > lastCid) now else lastCid + 1
         return lastCid
     }
 
     // cids with an upload/send job running, so a retry can't double-fire.
-    private val activeSends = mutableMapOf<Long, Job>()
+    internal val activeSends = mutableMapOf<Long, Job>()
 
     // Users already asked for this session (whether or not the server answered). Declared
     // before init, which resolves titles on its first sync.
-    private val askedUsers = mutableSetOf<Long>()
+    internal val askedUsers = mutableSetOf<Long>()
 
-    // Unsent per-chat input, loaded once and written back on a debounce.
-    private val drafts: MutableMap<Long, String> by lazy { cache.drafts().toMutableMap() }
-    private var draftFlushJob: Job? = null
+    // Unsent per-chat input, populated off the main thread at startup and flushed on debounce.
+    internal val drafts = mutableMapOf<Long, String>()
+    internal var draftFlushJob: Job? = null
+
+    /** Contacts added locally (or restored from disk cache) that may not have a 1:1 dialog on the server yet. */
+    internal val localAddedContacts = LinkedHashMap<Long, UserInfo>()
+
+    /**
+     * Contacts persisted locally in [AppCache] when MAX's server temporarily limits OP_CONTACT_UPDATE
+     * (`"Can't add contact. Profile is limited"`). Preserved across refreshes and restarts.
+     */
+    internal val pinnedLocalContacts = LinkedHashMap<Long, UserInfo>()
+    internal var pinnedContactsLoadedForUid: Long? = null
+
+    /** Contact ids restored from [AppCache] on cold start, verified once via CONTACT_INFO after the first sync. */
+    internal val restoredContactIds = HashSet<Long>()
 
     init {
         // Mirror the call session's state into AppState for the call UI.
@@ -1012,14 +911,12 @@ class AppViewModel(
                             outgoing.remove(cid)
                             s.pendingSends.minusPending(msg.chatId, cid)
                         } ?: s.pendingSends
-                    val known = s.chats.any { it.id == msg.chatId }
+                    val chatIndex = s.chats.indexOfFirst { it.id == msg.chatId }
                     val updated =
-                        if (known) {
-                            s.chats.withLastMessage(msg).map { c ->
-                                // Bump the badge only for chats we aren't looking at,
-                                // and never for our own (echoed) messages.
-                                if (c.id == msg.chatId && !isOpen && !fromMe) c.copy(unreadCount = c.unreadCount + 1) else c
-                            }
+                        if (chatIndex >= 0) {
+                            val row = s.chats[chatIndex].withLastMessage(msg)
+                            val updatedRow = if (!isOpen && !fromMe) row.copy(unreadCount = row.unreadCount + 1) else row
+                            s.chats.withChatAt(chatIndex, updatedRow)
                         } else {
                             // A message for a chat not in our list: a dialog we deleted that
                             // the other side revived, or a new dialog whose NOTIF_CHAT we
@@ -1030,7 +927,8 @@ class AppViewModel(
                             val isDialog = myId != null && msg.chatId == (myId xor msg.senderId)
                             val title =
                                 if (isDialog) s.contacts[msg.senderId] ?: "Диалог ${msg.chatId}" else "Чат"
-                            s.chats +
+                            s.chats.withChatAt(
+                                s.chats.size,
                                 Chat(
                                     id = msg.chatId,
                                     title = title,
@@ -1040,12 +938,13 @@ class AppViewModel(
                                     lastMessageTime = msg.time,
                                     unreadCount = if (fromMe) 0 else 1,
                                     isDialog = isDialog,
-                                )
+                                ),
+                            )
                         }
                     s.copy(
                         messages = messages,
                         pendingSends = prunedPending,
-                        chats = updated.sortedByDescending { it.lastEventTime },
+                        chats = updated,
                     )
                 }
                 // We're looking at this chat -> immediately mark the new message read.
@@ -1064,41 +963,43 @@ class AppViewModel(
                 val myId = _state.value.account?.userId ?: return@collect
                 // Our own mark: we read this chat on another device (e.g. the official app).
                 if (rm.userId == myId) {
-                    // shortcut: a partial read elsewhere also clears the whole badge; count the messages after the mark if that matters.
-                    _state.update { s -> s.copy(chats = s.chats.map { if (it.id == rm.chatId) it.copy(unreadCount = 0) else it }) }
+                    _state.update { s ->
+                        val chats =
+                            s.chats.mapIfAnyChanged {
+                                if (it.id == rm.chatId && it.unreadCount != 0) it.copy(unreadCount = 0) else it
+                            }
+                        if (chats === s.chats) s else s.copy(chats = chats)
+                    }
                     return@collect
                 }
                 // Only the OTHER party reading our messages flips them to ✓✓.
                 _state.update { s ->
                     // Persist the new read mark on the chat so re-opening it (same
                     // session) still shows ✓✓ — not just the currently open messages.
-                    val chats =
-                        s.chats.map {
-                            if (it.id == rm.chatId) {
-                                it.copy(
-                                    otherReadMark = maxOf(it.otherReadMark, rm.mark),
-                                    readMarks = it.readMarks.plusMark(rm.userId, rm.mark),
-                                )
-                            } else {
-                                it
-                            }
+                    fun applyReadMark(chat: Chat): Chat {
+                        if (chat.id != rm.chatId) return chat
+                        val nextOther = maxOf(chat.otherReadMark, rm.mark)
+                        val nextMarks = chat.readMarks.plusMark(rm.userId, rm.mark)
+                        return if (nextOther == chat.otherReadMark && nextMarks == chat.readMarks) {
+                            chat
+                        } else {
+                            chat.copy(otherReadMark = nextOther, readMarks = nextMarks)
                         }
-                    val current =
-                        s.currentChat?.let {
-                            if (it.id == rm.chatId) {
-                                it.copy(
-                                    otherReadMark = maxOf(it.otherReadMark, rm.mark),
-                                    readMarks = it.readMarks.plusMark(rm.userId, rm.mark),
-                                )
-                            } else {
-                                it
-                            }
-                        }
+                    }
+
+                    val chats = s.chats.mapIfAnyChanged(::applyReadMark)
+                    val current = s.currentChat?.let(::applyReadMark)
                     // Keep an open "who read this" sheet current too.
-                    val sheetMarks = if (s.currentChat?.id == rm.chatId) s.readMarks.plusMark(rm.userId, rm.mark) else s.readMarks
+                    val sheetMarks =
+                        if (s.currentChat?.id == rm.chatId) {
+                            val next = s.readMarks.plusMark(rm.userId, rm.mark)
+                            if (next == s.readMarks) s.readMarks else next
+                        } else {
+                            s.readMarks
+                        }
                     val messages =
                         if (s.currentChat?.id == rm.chatId) {
-                            s.messages.map { m ->
+                            s.messages.mapIfAnyChanged { m ->
                                 if (m.senderId == myId && m.time <= rm.mark && m.status != MessageStatus.READ) {
                                     m.copy(status = MessageStatus.READ)
                                 } else {
@@ -1108,7 +1009,11 @@ class AppViewModel(
                         } else {
                             s.messages
                         }
-                    s.copy(chats = chats, currentChat = current, messages = messages, readMarks = sheetMarks)
+                    if (chats === s.chats && current === s.currentChat && messages === s.messages && sheetMarks === s.readMarks) {
+                        s
+                    } else {
+                        s.copy(chats = chats, currentChat = current, messages = messages, readMarks = sheetMarks)
+                    }
                 }
             }
         }
@@ -1116,10 +1021,15 @@ class AppViewModel(
         viewModelScope.launch {
             client.presence.collect { p ->
                 _state.update {
-                    it.copy(
-                        onlineUsers = if (p.online) it.onlineUsers + p.userId else it.onlineUsers - p.userId,
-                        presence = it.presence + (p.userId to p),
-                    )
+                    val wasOnline = p.userId in it.onlineUsers
+                    if (wasOnline == p.online && it.presence[p.userId] == p) {
+                        it
+                    } else {
+                        it.copy(
+                            onlineUsers = if (p.online) it.onlineUsers + p.userId else it.onlineUsers - p.userId,
+                            presence = it.presence + (p.userId to p),
+                        )
+                    }
                 }
             }
         }
@@ -1147,17 +1057,17 @@ class AppViewModel(
                     if (s.currentChat?.id != u.chatId) {
                         s
                     } else {
-                        s.copy(
-                            messages =
-                                s.messages.map { m ->
-                                    if (m.id != u.messageId) {
-                                        m
-                                    } else {
-                                        val mineEmoji = m.reactions.firstOrNull { it.mine }?.emoji
-                                        m.copy(reactions = u.reactions.map { it.copy(mine = it.emoji == mineEmoji) })
-                                    }
-                                },
-                        )
+                        val updated =
+                            s.messages.mapIfAnyChanged { m ->
+                                if (m.id != u.messageId) {
+                                    m
+                                } else {
+                                    val mineEmoji = m.reactions.firstOrNull { it.mine }?.emoji
+                                    val nextReactions = u.reactions.map { it.copy(mine = it.emoji == mineEmoji) }
+                                    if (nextReactions == m.reactions) m else m.copy(reactions = nextReactions)
+                                }
+                            }
+                        if (updated === s.messages) s else s.copy(messages = updated)
                     }
                 }
             }
@@ -1211,7 +1121,7 @@ class AppViewModel(
         viewModelScope.launch {
             client.deletions.collect { d ->
                 _state.update { s ->
-                    if (s.currentChat?.id != d.chatId) {
+                    if (s.currentChat?.id != d.chatId || s.messages.none { it.id != null && it.id in d.messageIds }) {
                         s
                     } else {
                         s.copy(messages = s.messages.filterNot { it.id != null && it.id in d.messageIds })
@@ -1241,35 +1151,42 @@ class AppViewModel(
                     }
                 }
         }
-        // Keep the warm-start snapshot fresh. Collected from the state (rather than
-        // written at each mutation site) so every path that changes the chat list —
-        // sync, live pushes, late dialog-title resolution — is covered. conflate()
-        // plus a trailing delay throttles it to at most one write per interval.
+        // Keep the warm-start snapshot fresh. Pre-filtered by reference identity so
+        // high-frequency transient updates (voice/download progress, typing, presence)
+        // neither allocate a CachedSession nor run O(N) collection equality checks.
         viewModelScope.launch {
             _state
-                .map(::cacheableSnapshot)
+                .distinctUntilChanged { a, b ->
+                    a.demoMode == b.demoMode &&
+                        a.account === b.account &&
+                        a.chats === b.chats &&
+                        a.contacts === b.contacts &&
+                        a.contactsList === b.contactsList &&
+                        a.groupMembers === b.groupMembers
+                }.map(::cacheableSnapshot)
                 .distinctUntilChanged()
                 .conflate()
                 .collect { snapshot ->
                     if (snapshot != null) {
-                        cache.saveSession(snapshot.copy(savedAt = nowMillis()))
+                        val dated = snapshot.copy(savedAt = nowMillis())
+                        withContext(ioDispatcher) { cache.saveSession(dated) }
                         delay(CACHE_WRITE_THROTTLE_MS)
                     }
                 }
         }
-        // Keep each open chat's cached tail current. Driven off the state so every
-        // path is covered — history fetches, live pushes, edits, deletions — and
-        // throttled the same way as the session snapshot.
+        // Keep each open chat's cached tail current, pre-filtered by reference identity.
         viewModelScope.launch {
             _state
-                .map { s -> s.currentChat?.id?.let { id -> id to s.messages } }
+                .distinctUntilChanged { a, b ->
+                    a.currentChat?.id == b.currentChat?.id && a.messages === b.messages
+                }.map { s -> s.currentChat?.id?.let { id -> id to s.messages } }
                 .distinctUntilChanged()
                 .conflate()
                 .collect { open ->
                     // An empty list is "not loaded yet" far more often than "this chat
                     // is empty", so it is left alone rather than wiping a good cache.
                     if (open != null && open.second.isNotEmpty() && !_state.value.demoMode) {
-                        messageCache.save(open.first, open.second)
+                        withContext(ioDispatcher) { messageCache.save(open.first, open.second) }
                         delay(CACHE_WRITE_THROTTLE_MS)
                     }
                 }
@@ -1278,8 +1195,21 @@ class AppViewModel(
         if (prefs.token == null) {
             _state.update { it.copy(screen = Screen.LOGIN) }
         } else {
-            restoreCachedSession()
-            connectWithRetry(freshSession = true)
+            viewModelScope.launch {
+                restoreCachedSession()
+                connectWithRetry(freshSession = true)
+            }
+        }
+        if (spreadsheetFetcher != null) {
+            viewModelScope.launch {
+                val cachedSheet = withContext(ioDispatcher) { spreadsheetCache.load() }
+                if (cachedSheet != null && _state.value.spreadsheet == null) {
+                    _state.update { it.copy(spreadsheet = cachedSheet) }
+                }
+                if (_state.value.spreadsheetUrl.isNotBlank() && !_state.value.demoMode) {
+                    refreshSpreadsheet(silent = true)
+                }
+            }
         }
     }
 
@@ -1289,7 +1219,7 @@ class AppViewModel(
      * never overwrite a real account's snapshot). [CachedSession.savedAt] is left
      * at 0 here so the timestamp doesn't defeat distinctUntilChanged.
      */
-    private fun cacheableSnapshot(s: AppState): CachedSession? {
+    internal fun cacheableSnapshot(s: AppState): CachedSession? {
         if (s.demoMode) return null
         val account = s.account ?: return null
         return CachedSession(
@@ -1303,32 +1233,98 @@ class AppViewModel(
     }
 
     /**
-     * Paints the last known chat list before the network answers. Without it the
-     * first frames after launch show placeholder dialog titles ("Диалог <id>"),
-     * because a dialog's title is derived from the contact map when the chat is
-     * parsed — and is only patched up later, one fetchUser per dialog.
+     * Paints the last known chat list before the network answers. Decoded on
+     * [ioDispatcher] so cold startup never blocks the main thread on JSON/file I/O.
      */
-    private fun restoreCachedSession() {
-        // Drafts and download records are stored separately from the chat-list
-        // snapshot, so they are restored even when there is no snapshot to paint.
-        if (drafts.isNotEmpty()) _state.update { it.copy(drafts = drafts.toMap()) }
-        cache.downloadedFiles().takeIf { it.isNotEmpty() }?.let { refs ->
+    private data class StartupCacheSnapshot(
+        val drafts: Map<Long, String>,
+        val downloadedFiles: Map<Long, String>,
+        val session: CachedSession?,
+        val pinnedContacts: List<UserInfo>,
+        val sheet: SpreadsheetSnapshot?,
+    )
+
+    internal suspend fun restoreCachedSession() {
+        val uid = prefs.userId
+        val (loadedDrafts, refs, cached, loadedPinned, cachedSheet) =
+            withContext(ioDispatcher) {
+                StartupCacheSnapshot(
+                    drafts = cache.drafts(),
+                    downloadedFiles = cache.downloadedFiles(),
+                    session = uid?.let { cache.loadSession(it) },
+                    pinnedContacts = uid?.let { cache.loadPinnedContacts(it) }.orEmpty(),
+                    sheet = spreadsheetCache.load(),
+                )
+            }
+        if (cachedSheet != null && _state.value.spreadsheet == null) {
+            _state.update { it.copy(spreadsheet = cachedSheet) }
+        }
+        if (loadedDrafts.isNotEmpty()) {
+            // Preserve anything typed in the tiny window before restore finished.
+            loadedDrafts.forEach { (k, v) -> drafts.putIfAbsent(k, v) }
+            _state.update { it.copy(drafts = drafts.toMap()) }
+        }
+        if (refs.isNotEmpty()) {
             _state.update { it.copy(downloadedFiles = refs) }
         }
-        val cached = prefs.userId?.let { cache.loadSession(it) } ?: return
-        _state.update {
-            it.copy(
-                screen = Screen.CHATS,
-                account = cached.account ?: it.account,
-                chats = cached.chats,
-                contacts = cached.contacts,
-                contactsList = cached.contactsList,
-                groupMembers = cached.peers,
-            )
+        if (uid != null && pinnedContactsLoadedForUid != uid) {
+            pinnedContactsLoadedForUid = uid
+            loadedPinned.forEach { u ->
+                if (!u.blocked && u.id != uid) {
+                    val clean = u.copy(notContact = false)
+                    pinnedLocalContacts.putIfAbsent(clean.id, clean)
+                    localAddedContacts[clean.id] = clean
+                }
+            }
+        }
+        if (cached != null) {
+            cached.contactsList.forEach { u ->
+                if (!u.notContact && !u.blocked && u.id != cached.userId) {
+                    if (localAddedContacts.putIfAbsent(u.id, u) == null && u.id !in pinnedLocalContacts) {
+                        restoredContactIds += u.id
+                    }
+                }
+            }
+            _state.update {
+                val baseList = if (it.contactsList.isEmpty()) cached.contactsList else it.contactsList
+                val existingIds = baseList.mapTo(HashSet()) { c -> c.id }
+                val pinnedExtras = pinnedLocalContacts.values.filter { p -> p.id !in existingIds && !p.blocked }
+                val mergedList =
+                    if (pinnedExtras.isEmpty()) baseList else (baseList + pinnedExtras).sortedBy { c -> c.name.lowercase() }
+                val baseContacts = if (it.contacts.isEmpty()) cached.contacts else it.contacts
+                val mergedContacts =
+                    if (pinnedLocalContacts.isEmpty()) {
+                        baseContacts
+                    } else {
+                        baseContacts + pinnedLocalContacts.mapValues { (_, p) -> p.name }
+                    }
+                it.copy(
+                    screen = if (it.screen == Screen.LOADING) Screen.CHATS else it.screen,
+                    account = cached.account ?: it.account,
+                    chats = if (it.chats.isEmpty()) cached.chats else it.chats,
+                    contacts = mergedContacts,
+                    contactsList = mergedList,
+                    groupMembers = if (it.groupMembers.isEmpty()) cached.peers else it.groupMembers,
+                )
+            }
+        } else if (pinnedLocalContacts.isNotEmpty()) {
+            _state.update { s ->
+                val existingIds = s.contactsList.mapTo(HashSet()) { c -> c.id }
+                val pinnedExtras = pinnedLocalContacts.values.filter { p -> p.id !in existingIds && !p.blocked }
+                s.copy(
+                    contactsList =
+                        if (pinnedExtras.isEmpty()) {
+                            s.contactsList
+                        } else {
+                            (s.contactsList + pinnedExtras).sortedBy { c -> c.name.lowercase() }
+                        },
+                    contacts = s.contacts + pinnedLocalContacts.mapValues { (_, p) -> p.name },
+                )
+            }
         }
     }
 
-    private var connectJob: Job? = null
+    internal var connectJob: Job? = null
 
     /**
      * Records the unsent text of the open chat so it survives leaving the screen.
@@ -1347,16 +1343,16 @@ class AppViewModel(
             }
     }
 
-    private fun flushDrafts() {
+    internal fun flushDrafts() {
         draftFlushJob?.cancel()
         persistDrafts()
     }
 
-    private var lastTypingChatId = 0L
-    private var lastTypingSentAt = 0L
+    internal var lastTypingChatId = 0L
+    internal var lastTypingSentAt = 0L
 
     /** Sends MSG_TYPING at most once per [TYPING_SEND_INTERVAL_MS] per chat while the user types. */
-    private fun notifyTyping(
+    internal fun notifyTyping(
         chatId: Long,
         text: String,
     ) {
@@ -1369,16 +1365,18 @@ class AppViewModel(
     }
 
     /** Drops expired typing entries for [chatId] (and the chat's map once empty). */
-    private fun pruneTyping(chatId: Long) {
+    internal fun pruneTyping(chatId: Long) {
         val now = nowMillis()
         _state.update { s ->
-            val perChat = s.typing[chatId]?.filterValues { it > now }.orEmpty()
+            val current = s.typing[chatId] ?: return@update s
+            if (current.values.all { it > now }) return@update s
+            val perChat = current.filterValues { it > now }
             s.copy(typing = if (perChat.isEmpty()) s.typing - chatId else s.typing + (chatId to perChat))
         }
     }
 
     /** A message from [userId] in [chatId] ends their typing hint at once. */
-    private fun clearTyping(
+    internal fun clearTyping(
         chatId: Long,
         userId: Long,
     ) {
@@ -1395,52 +1393,63 @@ class AppViewModel(
      * not done per keystroke: the list isn't on screen while typing, so a write
      * (and a state update) once typing settles or the chat closes is enough.
      */
-    private fun persistDrafts() {
-        cache.saveDrafts(drafts)
-        _state.update { it.copy(drafts = drafts.toMap()) }
+    internal fun persistDrafts() {
+        val snapshot = drafts.toMap()
+        _state.update { it.copy(drafts = snapshot) }
+        viewModelScope.launch(ioDispatcher) { cache.saveDrafts(snapshot) }
     }
 
     /** Drops all locally stored data (snapshot + drafts). Used when the account goes away. */
-    private fun wipeLocalData() {
+    internal fun wipeLocalData() {
         draftFlushJob?.cancel()
         drafts.clear()
-        cache.clearAll()
-        messageCache.clear()
         outgoing.clear()
+        localAddedContacts.clear()
+        pinnedLocalContacts.clear()
+        pinnedContactsLoadedForUid = null
+        restoredContactIds.clear()
         activeSends.values.forEach { it.cancel() }
         activeSends.clear()
+        viewModelScope.launch(ioDispatcher) {
+            cache.clearAll()
+            messageCache.clear()
+        }
     }
 
     /**
-     * Forgets the cached conversation snapshot. Drafts (unsent user content) are
-     * kept, and the live session is untouched — the snapshot simply gets rewritten
-     * on the next sync or incoming message.
+     * Forgets the cached conversation snapshot. Drafts (unsent user content) and
+     * any cached spreadsheet snapshot are kept, and the live session is untouched.
      */
     fun clearCache() {
-        cache.clearCache()
-        messageCache.clear()
         _state.update { it.copy(notice = "Кэш очищен") }
-        refreshCacheSize()
-        // Emptying the image cache can mean deleting thousands of files, so it goes
-        // off the main thread — and the size is re-read once it's done.
         viewModelScope.launch {
-            withContext(Dispatchers.Default) { ImageDiskCache.clear() }
+            withContext(ioDispatcher) {
+                cache.clearCache()
+                messageCache.clear()
+                ImageDiskCache.clear()
+            }
             refreshCacheSize()
         }
     }
 
     /**
-     * Re-reads what the caches hold (the settings screen shows it). Both parts are
-     * cheap to measure: the data side is a handful of files, and Coil tracks its own
-     * size rather than walking the directory.
+     * Re-reads what the caches hold (the settings screen shows it) off the main
+     * thread so walking the message-blob directory never stalls UI frames.
      */
-    fun refreshCacheSize() =
-        _state.update {
-            it.copy(
-                dataCacheBytes = cache.sizeBytes() + messageCache.sizeBytes(),
-                imageCacheBytes = ImageDiskCache.sizeBytes,
-            )
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            val (dataBytes, imageBytes) =
+                withContext(ioDispatcher) {
+                    (cache.sizeBytes() + messageCache.sizeBytes()) to ImageDiskCache.sizeBytes
+                }
+            _state.update {
+                it.copy(
+                    dataCacheBytes = dataBytes,
+                    imageCacheBytes = imageBytes,
+                )
+            }
         }
+    }
 
     /**
      * Establishes the session and keeps retrying on transient failures (with
@@ -1448,7 +1457,7 @@ class AppViewModel(
      * [freshSession] forces a clean reconnect (needed when a previous session may
      * still be alive, since sync is once-per-connection).
      */
-    private fun connectWithRetry(freshSession: Boolean) {
+    internal fun connectWithRetry(freshSession: Boolean) {
         if (connectJob?.isActive == true) return
         val token = prefs.token ?: return
         connectJob =
@@ -1499,7 +1508,7 @@ class AppViewModel(
             }
     }
 
-    private fun reloadOpenChat(chat: Chat) {
+    internal fun reloadOpenChat(chat: Chat) {
         viewModelScope.launch {
             runCatching {
                 val history = withReadMarks(client.fetchHistory(chat.id, fromTime = nowMillis(), count = 50), chat)
@@ -1510,289 +1519,10 @@ class AppViewModel(
 
     fun dismissError() = _state.update { it.copy(error = null) }
 
-    private var passwordTrackId: String? = null
+    internal var passwordTrackId: String? = null
 
-    fun requestCode(phone: String) =
-        run {
-            // Server expects clean international format, e.g. +79991234567.
-            val normalized = "+" + phone.filter { it.isDigit() }
-            // Demo account (Play review): skip the network entirely.
-            if (normalized == DEMO_PHONE) {
-                demoPending = true
-                _state.update { it.copy(screen = Screen.CODE, codeLength = DEMO_CODE.length, busy = false, error = null) }
-                return@run
-            }
-            demoPending = false
-            pendingPhone = normalized
-            launchBusy {
-                client.connect(prefs.deviceId, prefs.mtInstance)
-                val len = client.startAuth(normalized)
-                _state.update { it.copy(screen = Screen.CODE, codeLength = len) }
-            }
-        }
-
-    fun submitCode(code: String) {
-        if (demoPending) {
-            if (code.trim() == DEMO_CODE) {
-                startDemo()
-            } else {
-                _state.update { it.copy(error = "Неверный код") }
-            }
-            return
-        }
-        launchBusy {
-            val result =
-                try {
-                    client.checkCode(code)
-                } catch (e: PasswordSetupRequiredException) {
-                    // Same dead end as PasswordRequiredNotSet, but the server said so in
-                    // words: explain what to do instead of showing only its message.
-                    client.disconnect()
-                    _state.update {
-                        it.copy(
-                            screen = Screen.LOGIN_RESTRICTED,
-                            loginRestrictedDetail = e.serverText,
-                            loginSuspended = false,
-                            recoveryUrl = recoveryUrlOrDefault(),
-                        )
-                    }
-                    return@launchBusy
-                } catch (e: ProfileSuspendedException) {
-                    // Suspended or blocked: Max restores it on the recovery site, not here.
-                    client.disconnect()
-                    _state.update {
-                        it.copy(
-                            screen = Screen.LOGIN_RESTRICTED,
-                            loginRestrictedDetail = e.serverText,
-                            loginSuspended = true,
-                            recoveryUrl = recoveryUrlOrDefault(),
-                        )
-                    }
-                    return@launchBusy
-                }
-            when (result) {
-                is CodeResult.Success -> {
-                    prefs.token = result.loginToken
-                    connectAndSync(result.loginToken)
-                }
-                is CodeResult.NeedPassword -> {
-                    passwordTrackId = result.trackId
-                    _state.update {
-                        it.copy(screen = Screen.PASSWORD, passwordHint = result.hint, passwordEmail = result.email)
-                    }
-                }
-                CodeResult.NeedRegister -> {
-                    _state.update { it.copy(screen = Screen.REGISTER) }
-                }
-                CodeResult.PasswordRequiredNotSet -> {
-                    // Nothing more this device can do: the password must be created on a
-                    // device that is already signed in; then the user retries from the phone.
-                    client.disconnect()
-                    _state.update {
-                        it.copy(
-                            screen = Screen.LOGIN_RESTRICTED,
-                            loginRestrictedDetail = null,
-                            loginSuspended = false,
-                            recoveryUrl = recoveryUrlOrDefault(),
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    /** The server-provided recovery URL, or the official default. */
-    private fun recoveryUrlOrDefault(): String = client.recoveryUrl?.takeIf { it.isNotBlank() } ?: MAX_RECOVERY_DEFAULT
-
-    /** "Повторить вход" on the restricted screen (or an expired login step): start over. */
-    fun restartLogin() {
-        passwordTrackId = null
-        _state.update {
-            it.copy(
-                screen = Screen.LOGIN,
-                error = null,
-                passwordHint = null,
-                passwordEmail = null,
-                loginRestrictedDetail = null,
-                loginSuspended = false,
-                restore = null,
-            )
-        }
-    }
-
-    /** Starts the offline demo session against [DemoMaxApi] (no network). */
-    private fun startDemo() {
-        demoPending = false
-        val demo = DemoMaxApi()
-        client = demo
-        viewModelScope.launch {
-            val result = client.sync("demo")
-            _state.update {
-                it.copy(
-                    screen = Screen.CHATS,
-                    demoMode = true,
-                    account = result.account,
-                    chats = result.chats,
-                    contacts = result.contacts,
-                    contactsList = result.contactsList,
-                    onlineUsers = result.online,
-                    presence = result.presence,
-                    privacy = result.privacy,
-                    reactionsMenu = result.reactionsMenu,
-                    pinLimit = result.pinLimit,
-                    pollsInDialogs = result.pollsInDialogs,
-                    // The demo has no live pushes, so its typing hint is set once and stays.
-                    typing = demo.typingNow,
-                    busy = false,
-                    error = null,
-                    reconnecting = false,
-                )
-            }
-            loadFolders()
-        }
-    }
-
-    fun submitRegister(firstName: String) =
-        launchBusy {
-            val token = client.register(firstName.trim())
-            prefs.token = token
-            connectAndSync(token)
-        }
-
-    fun submitPassword(password: String) =
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            val token =
-                try {
-                    client.checkPassword(password, trackId)
-                } catch (e: AuthSessionExpiredException) {
-                    // The password track is dead (timed out / attempts exhausted): the
-                    // official client sends the user back to the phone step, so do we.
-                    restartLogin()
-                    _state.update { it.copy(error = e.message) }
-                    return@launchBusy
-                }
-            prefs.token = token
-            connectAndSync(token)
-        }
-
-    // ------------------------------------------------------------------ forgotten password
-
-    private var restoreNewPassword: String? = null
-
-    /**
-     * "Забыли пароль?" on the password step. Only possible when the account has a recovery
-     * e-mail (the challenge names it); the code goes there, on the challenge's own track.
-     */
-    fun startPasswordRestore() {
-        val email = _state.value.passwordEmail ?: return
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            val info = restoreCall { client.restoreSendEmailCode(trackId) } ?: return@launchBusy
-            restoreNewPassword = null
-            _state.update {
-                it.copy(
-                    screen = Screen.PASSWORD_RESTORE,
-                    restore = PasswordRestore(RestoreStep.EMAIL_CODE, email, info.codeLength, nowMillis() + info.resendAfterMs),
-                )
-            }
-        }
-    }
-
-    fun restoreResendCode() =
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            val info = restoreCall { client.restoreSendEmailCode(trackId) } ?: return@launchBusy
-            _state.update { s ->
-                s.copy(
-                    restore =
-                        s.restore?.copy(
-                            codeLength = info.codeLength ?: s.restore.codeLength,
-                            resendAtMs =
-                                nowMillis() + info.resendAfterMs,
-                        ),
-                )
-            }
-        }
-
-    fun restoreSubmitCode(code: String) =
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            restoreCall { client.restoreCheckEmailCode(trackId, code.trim()) } ?: return@launchBusy
-            _state.update { s -> s.copy(restore = s.restore?.copy(step = RestoreStep.NEW_PASSWORD)) }
-        }
-
-    fun restoreSubmitPassword(
-        password: String,
-        repeat: String,
-    ) {
-        if (password != repeat) {
-            _state.update { it.copy(error = "Пароли не совпадают, попробуйте ещё раз") }
-            return
-        }
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            restoreCall { client.twoFaValidatePassword(trackId, password) } ?: return@launchBusy
-            restoreNewPassword = password
-            _state.update { s -> s.copy(restore = s.restore?.copy(step = RestoreStep.HINT)) }
-        }
-    }
-
-    /** Last step: optional hint, then set the password — which also signs the user in. */
-    fun restoreSubmitHint(hint: String) =
-        launchBusy {
-            val trackId = passwordTrackId ?: error("Нет идентификатора пароля")
-            val password = restoreNewPassword ?: error("Сначала придумайте пароль")
-            val h = hint.trim().ifBlank { null }
-            if (h != null) restoreCall { client.twoFaValidateHint(trackId, h) } ?: return@launchBusy
-            val token = restoreCall { client.restorePassword(trackId, password, h) } ?: return@launchBusy
-            restoreNewPassword = null
-            _state.update { it.copy(restore = null) }
-            prefs.token = token
-            connectAndSync(token)
-        }
-
-    /** Back from the restore flow to the password step. */
-    fun cancelPasswordRestore() {
-        restoreNewPassword = null
-        _state.update { it.copy(screen = Screen.PASSWORD, restore = null, error = null) }
-    }
-
-    /** Runs a restore step; a dead track sends the user back to the phone step, like elsewhere. */
-    private suspend fun <T> restoreCall(block: suspend () -> T): T? =
-        try {
-            block()
-        } catch (e: AuthSessionExpiredException) {
-            restoreNewPassword = null
-            restartLogin()
-            _state.update { it.copy(error = e.message, restore = null) }
-            null
-        }
-
-    private suspend fun connectAndSync(token: String) {
-        // The shared client may already be connected (and already synced once) from
-        // a previous Activity/background session, and sync is once-per-connection —
-        // so always (re)connect fresh here.
-        client.disconnect()
-        client.connect(prefs.deviceId, prefs.mtInstance)
-        val result = client.sync(token)
-        applySync(result) { it.copy(screen = Screen.CHATS, busy = false) }
-        ratePrompt.recordUse(nowMillis())
-        resolveDialogTitles()
-        afterSync()
-        pendingInvite?.let { invite ->
-            pendingInvite = null
-            openInvite(invite)
-        }
-        // If a notification asked us to open a specific chat, do it now.
-        val pending = pendingOpenChatId
-        if (pending != null) {
-            pendingOpenChatId = null
-            result.chats.firstOrNull { it.id == pending }?.let { openChat(it) }
-        }
-    }
-
-    private var pendingOpenChatId: Long? = null
+    internal var restoreNewPassword: String? = null
+    internal var pendingOpenChatId: Long? = null
 
     /** Opens a chat by id (used when a message notification is tapped). */
     fun openChatById(id: Long) {
@@ -1805,16 +1535,14 @@ class AppViewModel(
         /** A message to load history back to and scroll to (a search hit). */
         jumpTo: Message? = null,
     ) {
-        // Snapshot the unread count now (for the "new messages" divider), since
-        // we're about to clear it by marking the chat read.
-        // Paint the cached tail straight away; the history fetch below replaces it.
-        val cached = messageCache.load(chat.id)
+        refreshSpreadsheetIfStale()
+        // Switch screen immediately without blocking the tap frame on disk I/O;
+        // the cached tail loads on ioDispatcher right before the network history fetch.
         _state.update {
             it.copy(
                 screen = Screen.CHAT,
                 currentChat = chat,
-                // With unread messages the cache can't place the first unread (it lacks the new ones): wait for the server page.
-                messages = if (chat.unreadCount > 0) emptyList() else cached,
+                messages = emptyList(),
                 draft = drafts[chat.id] ?: "",
                 openUnreadCount = chat.unreadCount,
                 loadingOlder = false,
@@ -1828,15 +1556,26 @@ class AppViewModel(
             )
         }
         launchBusy {
+            // With unread messages the cache can't place the first unread: wait for the server page.
+            if (chat.unreadCount <= 0) {
+                val cached = withContext(ioDispatcher) { messageCache.load(chat.id) }
+                if (cached.isNotEmpty()) {
+                    _state.update { s ->
+                        if (s.currentChat?.id == chat.id && s.messages.isEmpty()) s.copy(messages = cached) else s
+                    }
+                }
+            }
             val history =
                 withReadMarks(
                     client.fetchHistory(chat.id, fromTime = nowMillis(), count = 50),
                     chat,
                 )
-            _state.update { it.copy(messages = history) }
+            _state.update { s -> if (s.currentChat?.id == chat.id) s.copy(messages = history) else s }
             // Cached at once rather than waiting for the throttled collector: this is
             // the authoritative copy, and it's what the next open will paint.
-            if (!_state.value.demoMode) messageCache.save(chat.id, history)
+            if (!_state.value.demoMode) {
+                withContext(ioDispatcher) { messageCache.save(chat.id, history) }
+            }
             resolveUnknownSenders(history)
             // Mark read on the server and clear the local unread badge.
             history.lastOrNull()?.let { last ->
@@ -1848,15 +1587,15 @@ class AppViewModel(
             _state.update { s ->
                 s.copy(chats = s.chats.map { if (it.id == chat.id) it.copy(unreadCount = 0) else it })
             }
-            if (jumpTo != null) {
+            if (jumpTo != null && _state.value.currentChat?.id == chat.id) {
                 // Flagged, so a scroll to the top can't fetch the same page alongside it.
                 _state.update { it.copy(loadingOlder = true) }
                 try {
                     pageBackTo(chat, jumpTo)
                 } finally {
-                    _state.update { it.copy(loadingOlder = false) }
+                    _state.update { if (it.currentChat?.id == chat.id) it.copy(loadingOlder = false) else it }
                 }
-                _state.update { it.copy(jumpTo = jumpTo.id) }
+                _state.update { if (it.currentChat?.id == chat.id) it.copy(jumpTo = jumpTo.id) else it }
             }
         }
     }
@@ -1879,6 +1618,7 @@ class AppViewModel(
                 screen = Screen.CHATS,
                 currentChat = null,
                 messages = emptyList(),
+                error = null,
                 draft = "",
                 searchBackTo = null,
                 searchOpenedChat = false,
@@ -1896,7 +1636,7 @@ class AppViewModel(
      * nothing left unsent in the chat they're leaving, not straight after a reconnect,
      * and at most once per session. Whether they qualify at all is [RatePrompt]'s call.
      */
-    private fun isCalmMomentForRating(): Boolean {
+    internal fun isCalmMomentForRating(): Boolean {
         val s = _state.value
         val now = nowMillis()
         val chatId = s.currentChat?.id
@@ -1933,11 +1673,50 @@ class AppViewModel(
         // Seed from cached info, then fetch full details.
         val cached =
             _state.value.contactsList.firstOrNull { it.id == userId }
+                ?: _state.value.groupMembers[userId]
                 ?: _state.value.contacts[userId]?.let { UserInfo(userId, it) }
         _state.update { it.copy(screen = Screen.USER, viewingUser = cached) }
         viewModelScope.launch {
             runCatching { client.fetchUser(userId) }.getOrNull()?.let { full ->
-                _state.update { if (it.screen == Screen.USER) it.copy(viewingUser = full) else it }
+                val pinned = pinnedLocalContacts[userId]
+                if (pinned != null && !full.blocked) {
+                    val merged = mergePinnedWithServer(pinned, full)
+                    pinLocalContact(merged)
+                    _state.update { s ->
+                        s.copy(
+                            viewingUser = if (s.screen == Screen.USER) merged else s.viewingUser,
+                            contactsList =
+                                (s.contactsList.filterNot { it.id == userId } + merged)
+                                    .sortedBy { it.name.lowercase() },
+                            contacts = s.contacts + (userId to merged.name),
+                        )
+                    }
+                } else {
+                    if (full.notContact || full.blocked) {
+                        unpinLocalContact(userId)
+                        localAddedContacts.remove(userId)
+                        restoredContactIds.remove(userId)
+                    }
+                    _state.update { s ->
+                        val cleanedContacts =
+                            if (full.notContact || full.blocked) {
+                                s.contactsList.filterNot { it.id == userId }
+                            } else {
+                                s.contactsList
+                            }
+                        val updatedPeers =
+                            if (full.notContact || full.blocked) {
+                                s.groupMembers + (userId to full)
+                            } else {
+                                s.groupMembers
+                            }
+                        s.copy(
+                            viewingUser = if (s.screen == Screen.USER) full else s.viewingUser,
+                            contactsList = cleanedContacts,
+                            groupMembers = updatedPeers,
+                        )
+                    }
+                }
             }
         }
     }
@@ -1964,10 +1743,11 @@ class AppViewModel(
                         .thenBy { it.name.lowercase() },
                 )
             _state.update {
+                val updatedMembers = if (members.isEmpty()) it.groupMembers else mergeGroupMembersMap(it.groupMembers, members)
                 if (it.screen == Screen.GROUP && it.viewingGroup?.id == chat.id) {
-                    it.copy(groupMemberList = sorted, groupMembersLoading = false)
+                    it.copy(groupMemberList = sorted, groupMembersLoading = false, groupMembers = updatedMembers)
                 } else {
-                    it
+                    it.copy(groupMembers = updatedMembers)
                 }
             }
         }
@@ -2033,7 +1813,7 @@ class AppViewModel(
     fun closeReactions() = _state.update { it.copy(reactionsMessageId = null, reactedBy = null) }
 
     /** Fetches, in one batch, the users among [ids] we have no name for (for lists of people). */
-    private suspend fun resolveUsers(ids: List<Long>) {
+    internal suspend fun resolveUsers(ids: List<Long>) {
         val s = _state.value
         val unknown = ids.distinct().filter { it != s.account?.userId && it !in s.contacts && it !in s.groupMembers }
         if (unknown.isEmpty()) return
@@ -2182,7 +1962,7 @@ class AppViewModel(
     }
 
     /** Re-syncs so a chat we just created is in the list, then opens it if we learned its id. */
-    private suspend fun syncAndOpen(newId: Long?) {
+    internal suspend fun syncAndOpen(newId: Long?) {
         // The demo keeps no token but its offline sync still has the new chat.
         val syncToken = prefs.token ?: "demo".takeIf { _state.value.demoMode }
         if (syncToken != null) {
@@ -2192,7 +1972,12 @@ class AppViewModel(
                 val result = client.sync(syncToken)
                 result.refreshedToken?.let { if (it != prefs.token) prefs.token = it }
                 _state.update {
-                    it.copy(chats = withLocalPins(result.chats), contacts = result.contacts, contactsList = result.contactsList)
+                    it.copy(
+                        chats = withLocalPins(result.chats),
+                        contacts = withLocalContactNames(result.contacts),
+                        contactsList = withLocalContacts(result.contactsList, result.peers.keys),
+                        groupMembers = it.groupMembers + result.peers,
+                    )
                 }
             }
         }
@@ -2238,6 +2023,1011 @@ class AppViewModel(
         }
     }
 
+    private fun mergePinnedWithServer(
+        pinned: UserInfo,
+        server: UserInfo,
+    ): UserInfo =
+        pinned.copy(
+            avatarUrl = server.avatarUrl ?: pinned.avatarUrl,
+            description = server.description ?: pinned.description,
+            phone = server.phone ?: pinned.phone,
+            link = server.link ?: pinned.link,
+            registrationTime = server.registrationTime ?: pinned.registrationTime,
+            blocked = server.blocked,
+            notContact = false,
+        )
+
+    private fun persistPinnedContactsSnapshot() {
+        if (_state.value.demoMode) return
+        val uid = _state.value.account?.userId ?: prefs.userId ?: return
+        cache.savePinnedContacts(uid, pinnedLocalContacts.values.toList())
+    }
+
+    internal fun pinLocalContact(user: UserInfo) {
+        val clean = user.copy(notContact = false)
+        pinnedLocalContacts[clean.id] = clean
+        localAddedContacts[clean.id] = clean
+        restoredContactIds.remove(clean.id)
+        val uid = _state.value.account?.userId ?: prefs.userId
+        if (uid != null) pinnedContactsLoadedForUid = uid
+        persistPinnedContactsSnapshot()
+    }
+
+    internal fun unpinLocalContact(userId: Long): UserInfo? {
+        val removed = pinnedLocalContacts.remove(userId)
+        if (removed != null) {
+            persistPinnedContactsSnapshot()
+        }
+        return removed
+    }
+
+    private fun mergeGroupMembersMap(
+        existing: Map<Long, UserInfo>,
+        incoming: Iterable<UserInfo>,
+    ): Map<Long, UserInfo> {
+        val merged = LinkedHashMap(existing)
+        for (u in incoming) {
+            val prev = merged[u.id]
+            merged[u.id] =
+                if (prev != null) {
+                    u.copy(
+                        phone = u.phone ?: prev.phone,
+                        avatarUrl = u.avatarUrl ?: prev.avatarUrl,
+                        description = u.description ?: prev.description,
+                        link = u.link ?: prev.link,
+                    )
+                } else {
+                    u
+                }
+        }
+        return merged
+    }
+
+    internal fun withLocalContacts(
+        serverList: List<UserInfo>,
+        nonContactIds: Set<Long> = emptySet(),
+    ): List<UserInfo> {
+        nonContactIds.forEach { id ->
+            if (id !in pinnedLocalContacts) {
+                localAddedContacts.remove(id)
+            }
+            restoredContactIds.remove(id)
+        }
+        var pinnedChanged = false
+        val mappedServerList =
+            serverList.map { u ->
+                restoredContactIds.remove(u.id)
+                val pinned = pinnedLocalContacts[u.id]
+                if (pinned != null) {
+                    if (u.blocked) {
+                        pinnedLocalContacts.remove(u.id)
+                        localAddedContacts.remove(u.id)
+                        pinnedChanged = true
+                        u
+                    } else {
+                        val merged = mergePinnedWithServer(pinned, u)
+                        if (merged != pinned) {
+                            pinnedLocalContacts[u.id] = merged
+                            pinnedChanged = true
+                        }
+                        localAddedContacts[u.id] = merged
+                        merged
+                    }
+                } else {
+                    if (u.id in localAddedContacts) localAddedContacts[u.id] = u
+                    u
+                }
+            }
+        if (pinnedChanged) persistPinnedContactsSnapshot()
+        val hasPinnedOverrides = mappedServerList !== serverList && pinnedLocalContacts.isNotEmpty()
+        if (localAddedContacts.isEmpty()) {
+            return if (hasPinnedOverrides) mappedServerList.sortedBy { it.name.lowercase() } else mappedServerList
+        }
+        val knownIds = mappedServerList.mapTo(HashSet()) { it.id }
+        val extras = localAddedContacts.values.filter { it.id !in knownIds && !it.notContact && !it.blocked }
+        return if (extras.isEmpty() && !hasPinnedOverrides) {
+            mappedServerList
+        } else {
+            (mappedServerList + extras).sortedBy { it.name.lowercase() }
+        }
+    }
+
+    internal fun withLocalContactNames(serverNames: Map<Long, String>): Map<Long, String> {
+        if (localAddedContacts.isEmpty() && pinnedLocalContacts.isEmpty()) return serverNames
+        val base = localAddedContacts.mapValues { it.value.name } + serverNames
+        return if (pinnedLocalContacts.isEmpty()) {
+            base
+        } else {
+            base + pinnedLocalContacts.mapValues { it.value.name }
+        }
+    }
+
+    /** Inserts or updates [user] in the Contacts tab, name map, open profile and 1:1 dialog header. */
+    internal fun upsertContact(user: UserInfo) {
+        val clean = user.copy(notContact = false)
+        localAddedContacts[clean.id] = clean
+        restoredContactIds.remove(clean.id)
+        val myId = _state.value.account?.userId
+
+        fun retitle(c: Chat) = c.retitleIfDialogWith(myId, clean.id, clean.name)
+
+        _state.update { s ->
+            val merged =
+                (s.contactsList.filterNot { it.id == clean.id } + clean)
+                    .sortedBy { it.name.lowercase() }
+            s.copy(
+                viewingUser =
+                    s.viewingUser?.let {
+                        if (it.id == clean.id) {
+                            clean.copy(
+                                avatarUrl = clean.avatarUrl ?: it.avatarUrl,
+                                description = clean.description ?: it.description,
+                                phone = clean.phone ?: it.phone,
+                                link = clean.link ?: it.link,
+                                registrationTime = clean.registrationTime ?: it.registrationTime,
+                            )
+                        } else {
+                            it
+                        }
+                    },
+                contacts = s.contacts + (clean.id to clean.name),
+                contactsList = merged,
+                chats = s.chats.map(::retitle),
+                currentChat = s.currentChat?.let(::retitle),
+            )
+        }
+    }
+
+    /** «Добавить в контакты» for an already-known [user] (e.g. from their profile page or a 1:1 chat). */
+    fun addUserToContacts(
+        user: UserInfo,
+        firstName: String = "",
+        lastName: String = "",
+    ) {
+        val first = firstName.trim().ifEmpty { user.firstName ?: user.name.substringBefore(' ') }.trim()
+        if (first.isEmpty()) return
+        val hasCustomName = firstName.isNotBlank() || lastName.isNotBlank()
+        val last = if (hasCustomName) lastName.trim().ifEmpty { null } else user.lastName
+        val display = listOfNotNull(first, last).joinToString(" ")
+        val added = user.copy(name = display, firstName = first, lastName = last, notContact = false)
+        val prevEntry = _state.value.contactsList.firstOrNull { it.id == user.id }
+        val prevName = _state.value.contacts[user.id]
+        val wasLocal = localAddedContacts[user.id]
+        upsertContact(added)
+        viewModelScope.launch {
+            try {
+                val serverCopy = client.addContact(user.id, first, last)
+                unpinLocalContact(user.id)
+                serverCopy?.let(::upsertContact)
+                _state.update { it.copy(notice = "Контакт добавлен") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e.isMaxProfileLimited()) {
+                    pinLocalContact(added)
+                    upsertContact(added)
+                    _state.update {
+                        it.copy(notice = "Контакт сохранён в приложении (сервер MAX временно ограничил добавление контактов)")
+                    }
+                } else {
+                    if (wasLocal == null) localAddedContacts.remove(user.id) else localAddedContacts[user.id] = wasLocal
+                    showUser(user)
+                    _state.update { s ->
+                        val restoredList =
+                            if (prevEntry == null) {
+                                s.contactsList.filterNot { it.id == user.id }
+                            } else {
+                                (s.contactsList.filterNot { it.id == user.id } + prevEntry).sortedBy { it.name.lowercase() }
+                            }
+                        val restoredNames =
+                            if (prevName == null) {
+                                s.contacts - user.id
+                            } else {
+                                s.contacts + (user.id to prevName)
+                            }
+                        s.copy(
+                            contactsList = restoredList,
+                            contacts = restoredNames,
+                            notice = e.message ?: "Не удалось добавить контакт",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** «Добавить контакт» by phone number, with an optional custom [firstName] and [lastName]. */
+    fun addContactByPhone(
+        phone: String,
+        firstName: String = "",
+        lastName: String = "",
+    ) {
+        val normalized = normalizeContactPhone(phone)
+        if (normalized.isEmpty()) {
+            _state.update { it.copy(notice = "Введите номер телефона") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(busy = true) }
+            when (val result = lookupByPhone(normalized)) {
+                is LookupResult.RateLimited -> _state.update { it.copy(busy = false, notice = RATE_LIMIT_MSG) }
+                is LookupResult.NotOnMax ->
+                    _state.update { it.copy(busy = false, notice = "У этого контакта нет аккаунта MAX") }
+                is LookupResult.Ok -> {
+                    try {
+                        val outcome = addResolvedUserToContacts(result.user, normalized, firstName, lastName)
+                        val msg =
+                            if (outcome.savedLocallyOnly) {
+                                "Контакт сохранён в приложении (сервер MAX временно ограничил добавление контактов)"
+                            } else {
+                                "Контакт добавлен"
+                            }
+                        _state.update { it.copy(busy = false, notice = msg) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        _state.update { it.copy(busy = false, notice = e.message ?: "Не удалось добавить контакт") }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Imports all [entries] extracted from a spreadsheet tab (e.g. «Координаторы») into MAX contacts.
+     *
+     * Skips numbers already present in [AppState.contactsList] without burning phone-lookup quota,
+     * pre-loads group chat participants to resolve shared-group coordinators by phone or unique FIO,
+     * paces [lookupByPhone] across MAX's short-window anti-abuse limit, and persists resolved contacts
+     * locally in [AppCache] when MAX temporarily limits server-side `OP_CONTACT_UPDATE`.
+     */
+    fun importContactsFromSpreadsheet(
+        entries: List<SpreadsheetContactEntry>,
+        sheetLabel: String = "",
+    ) {
+        val uniqueEntries = LinkedHashMap<String, SpreadsheetContactEntry>()
+        for (entry in entries) {
+            val normalized = normalizeContactPhone(entry.phone)
+            if (normalized.isEmpty()) continue
+            uniqueEntries.putIfAbsent(normalized, entry)
+        }
+        if (uniqueEntries.isEmpty()) {
+            _state.update { it.copy(notice = "На выбранном листе нет новых номеров телефонов") }
+            return
+        }
+
+        val label = sheetLabel.trim().ifEmpty { "Таблица" }
+        val total = uniqueEntries.size
+        spreadsheetContactImportJob?.cancel()
+        spreadsheetContactImportJob =
+            viewModelScope.launch {
+                var processed = 0
+                var added = 0
+                var alreadySaved = 0
+                var notOnMax = 0
+                var failed = 0
+                var savedLocallyOnly = 0
+                var serverAddLimited = false
+                var stoppedByRateLimit = false
+                var lastError: String? = null
+
+                fun publishProgress(
+                    waiting: Boolean = false,
+                    finished: Boolean = false,
+                    summaryMessage: String? = null,
+                ) {
+                    _state.update {
+                        it.copy(
+                            spreadsheetContactImport =
+                                SpreadsheetContactImportProgress(
+                                    sheetLabel = label,
+                                    processed = processed,
+                                    total = total,
+                                    added = added,
+                                    alreadySaved = alreadySaved,
+                                    notOnMax = notOnMax,
+                                    failed = failed,
+                                    savedLocallyOnly = savedLocallyOnly,
+                                    waitingForRateLimit = waiting,
+                                    finished = finished,
+                                    stoppedByRateLimit = stoppedByRateLimit,
+                                    summaryMessage = summaryMessage,
+                                ),
+                        )
+                    }
+                }
+
+                publishProgress()
+
+                val hasUnresolvedEntries =
+                    uniqueEntries.keys.any { phone ->
+                        _state.value.contactsList.none { c ->
+                            !c.notContact && c.phone?.let(::normalizeContactPhone) == phone
+                        }
+                    }
+                val groupChats =
+                    _state.value.chats
+                        .filter { !it.isDialog && !it.isChannel }
+                        .sortedByDescending { it.participantsCount ?: 0 }
+                        .take(5)
+                val groupMessagesByChatId = LinkedHashMap<Long, List<Message>>()
+                if (hasUnresolvedEntries) {
+                    for (groupChat in groupChats) {
+                        val members =
+                            try {
+                                client.getChatMembers(groupChat.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                emptyList()
+                            }
+                        if (members.isNotEmpty()) {
+                            _state.update { s -> s.copy(groupMembers = mergeGroupMembersMap(s.groupMembers, members)) }
+                        }
+                    }
+                }
+
+                for ((normalizedPhone, entry) in uniqueEntries) {
+                    val currentState = _state.value
+                    val existingByPhone =
+                        currentState.contactsList.firstOrNull { c ->
+                            !c.notContact && c.phone?.let(::normalizeContactPhone) == normalizedPhone
+                        }
+                    if (existingByPhone != null) {
+                        val existingTokens =
+                            parsePersonNameTokens(
+                                existingByPhone.name,
+                                existingByPhone.firstName.orEmpty(),
+                                existingByPhone.lastName.orEmpty(),
+                            )
+                        if (existingTokens.core.size < 2 && entry.lastName.isNotBlank()) {
+                            enrichSingleNameContactFromSpreadsheet(
+                                existing = existingByPhone,
+                                firstName = entry.firstName,
+                                lastName = entry.lastName,
+                                skipServerRename = serverAddLimited,
+                            ).let { if (it) serverAddLimited = true }
+                        }
+                        alreadySaved++
+                        processed++
+                        publishProgress()
+                        continue
+                    }
+
+                    val myId = currentState.account?.userId
+                    val knownMemberByPhone =
+                        currentState.groupMembers.values.firstOrNull { u ->
+                            u.id != myId && !u.blocked && u.phone?.let(::normalizeContactPhone) == normalizedPhone
+                        }
+                    if (knownMemberByPhone != null) {
+                        try {
+                            val outcome =
+                                addResolvedUserToContacts(
+                                    found = FoundUser(knownMemberByPhone.id, knownMemberByPhone.name),
+                                    normalizedPhone = normalizedPhone,
+                                    firstName = entry.firstName,
+                                    lastName = entry.lastName,
+                                    skipServerAdd = serverAddLimited,
+                                )
+                            if (outcome.savedLocallyOnly) {
+                                serverAddLimited = true
+                                savedLocallyOnly++
+                            }
+                            added++
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Throwable) {
+                            failed++
+                            lastError = e.message
+                        }
+                        processed++
+                        publishProgress()
+                        continue
+                    }
+
+                    val fioCandidate = findUniqueKnownUserByFio(entry, normalizedPhone, currentState)
+                    if (fioCandidate != null) {
+                        val full =
+                            try {
+                                client.fetchUser(fioCandidate.id)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                null
+                            }
+                        if (full != null) {
+                            _state.update { s -> s.copy(groupMembers = mergeGroupMembersMap(s.groupMembers, listOf(full))) }
+                        }
+                        val fetchedNorm = full?.phone?.let(::normalizeContactPhone).orEmpty()
+                        val phoneMatchesOrHidden = fetchedNorm.isEmpty() || fetchedNorm == normalizedPhone
+                        if (phoneMatchesOrHidden) {
+                            val digits = normalizedPhone.removePrefix("+")
+                            val existingContact =
+                                _state.value.contactsList.firstOrNull { !it.notContact && it.id == fioCandidate.id }
+                            if (existingContact != null) {
+                                if (existingContact.phone.isNullOrBlank()) {
+                                    val enriched = existingContact.copy(phone = full?.phone ?: digits)
+                                    if (enriched.id in pinnedLocalContacts) pinLocalContact(enriched)
+                                    upsertContact(enriched)
+                                }
+                                alreadySaved++
+                                processed++
+                                publishProgress()
+                                continue
+                            }
+                            try {
+                                val outcome =
+                                    addResolvedUserToContacts(
+                                        found = FoundUser(fioCandidate.id, full?.name ?: fioCandidate.name),
+                                        normalizedPhone = normalizedPhone,
+                                        firstName = entry.firstName,
+                                        lastName = entry.lastName,
+                                        prefetchedUser = full,
+                                        skipServerAdd = serverAddLimited,
+                                    )
+                                if (outcome.savedLocallyOnly) {
+                                    serverAddLimited = true
+                                    savedLocallyOnly++
+                                }
+                                added++
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                failed++
+                                lastError = e.message
+                            }
+                            processed++
+                            publishProgress()
+                            continue
+                        }
+                    }
+
+                    val waitShortMs = shortWindowWaitMillis()
+                    if (waitShortMs > 0L) {
+                        publishProgress(waiting = true)
+                        delay(waitShortMs)
+                        publishProgress(waiting = false)
+                    }
+
+                    when (val result = lookupByPhone(normalizedPhone)) {
+                        is LookupResult.RateLimited -> {
+                            stoppedByRateLimit = true
+                            break
+                        }
+                        is LookupResult.NotOnMax -> {
+                            val patronymicCandidate =
+                                findUniqueKnownUserByGivenAndPatronymic(entry, normalizedPhone, _state.value)
+                                    ?: findUniqueGroupSenderByEmail(
+                                        entry = entry,
+                                        normalizedPhone = normalizedPhone,
+                                        groupChats = groupChats,
+                                        groupMessagesByChatId = groupMessagesByChatId,
+                                        state = _state.value,
+                                    )
+                            var rescued = false
+                            if (patronymicCandidate != null) {
+                                val full =
+                                    try {
+                                        client.fetchUser(patronymicCandidate.id)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                val fetchedNorm = full?.phone?.let(::normalizeContactPhone).orEmpty()
+                                if (fetchedNorm.isEmpty() || fetchedNorm == normalizedPhone) {
+                                    rescued = true
+                                    try {
+                                        val outcome =
+                                            addResolvedUserToContacts(
+                                                found =
+                                                    FoundUser(
+                                                        patronymicCandidate.id,
+                                                        full?.name ?: patronymicCandidate.name,
+                                                    ),
+                                                normalizedPhone = normalizedPhone,
+                                                firstName = entry.firstName,
+                                                lastName = entry.lastName,
+                                                prefetchedUser = full,
+                                                skipServerAdd = serverAddLimited,
+                                            )
+                                        if (outcome.savedLocallyOnly) {
+                                            serverAddLimited = true
+                                            savedLocallyOnly++
+                                        }
+                                        added++
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        failed++
+                                        lastError = e.message
+                                    }
+                                }
+                            }
+                            if (!rescued) {
+                                notOnMax++
+                            }
+                            processed++
+                            publishProgress()
+                        }
+                        is LookupResult.Ok -> {
+                            if (result.user.userId == _state.value.account?.userId) {
+                                processed++
+                                publishProgress()
+                                continue
+                            }
+                            val existingById =
+                                _state.value.contactsList.firstOrNull { !it.notContact && it.id == result.user.userId }
+                            if (existingById != null) {
+                                if (existingById.phone.isNullOrBlank()) {
+                                    val enriched = existingById.copy(phone = normalizedPhone.removePrefix("+"))
+                                    if (enriched.id in pinnedLocalContacts) pinLocalContact(enriched)
+                                    upsertContact(enriched)
+                                }
+                                alreadySaved++
+                                processed++
+                                publishProgress()
+                                continue
+                            }
+                            try {
+                                val outcome =
+                                    addResolvedUserToContacts(
+                                        found = result.user,
+                                        normalizedPhone = normalizedPhone,
+                                        firstName = entry.firstName,
+                                        lastName = entry.lastName,
+                                        skipServerAdd = serverAddLimited,
+                                    )
+                                if (outcome.savedLocallyOnly) {
+                                    serverAddLimited = true
+                                    savedLocallyOnly++
+                                }
+                                added++
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Throwable) {
+                                failed++
+                                lastError = e.message
+                            }
+                            processed++
+                            publishProgress()
+                        }
+                    }
+                }
+
+                val parts =
+                    buildList {
+                        if (added > 0) {
+                            if (savedLocallyOnly > 0) {
+                                add("добавлено: $added (сохранено в приложении)")
+                            } else {
+                                add("добавлено: $added")
+                            }
+                        }
+                        if (alreadySaved > 0) add("уже в контактах: $alreadySaved")
+                        if (notOnMax > 0) add("нет в MAX: $notOnMax")
+                        if (failed > 0) add("ошибок: $failed")
+                    }
+                val summary =
+                    when {
+                        stoppedByRateLimit && parts.isNotEmpty() ->
+                            "Импорт приостановлен лимитом MAX (${parts.joinToString(", ")}). Остальные можно догрузить позже."
+                        stoppedByRateLimit -> RATE_LIMIT_MSG
+                        parts.isNotEmpty() -> "Контакты ($label) — ${parts.joinToString(", ")}"
+                        lastError != null -> "Не удалось добавить контакты: $lastError"
+                        else -> "Новых контактов для добавления не найдено"
+                    }
+                publishProgress(waiting = false, finished = true, summaryMessage = summary)
+                _state.update { it.copy(notice = summary) }
+            }
+    }
+
+    /** Stops an in-flight bulk contact import started by [importContactsFromSpreadsheet]. */
+    fun cancelSpreadsheetContactImport() {
+        spreadsheetContactImportJob?.cancel()
+        spreadsheetContactImportJob = null
+        _state.update { s ->
+            val current = s.spreadsheetContactImport
+            if (current != null && !current.finished) {
+                val msg = "Импорт контактов остановлен (добавлено: ${current.added})"
+                s.copy(
+                    spreadsheetContactImport =
+                        current.copy(
+                            waitingForRateLimit = false,
+                            finished = true,
+                            summaryMessage = msg,
+                        ),
+                    notice = msg,
+                )
+            } else {
+                s.copy(spreadsheetContactImport = null)
+            }
+        }
+    }
+
+    private data class AddResolvedOutcome(
+        val savedLocallyOnly: Boolean,
+    )
+
+    private suspend fun addResolvedUserToContacts(
+        found: FoundUser,
+        normalizedPhone: String,
+        firstName: String,
+        lastName: String,
+        prefetchedUser: UserInfo? = null,
+        skipServerAdd: Boolean = false,
+    ): AddResolvedOutcome {
+        val digits = normalizedPhone.removePrefix("+")
+        val full =
+            prefetchedUser
+                ?: try {
+                    client.fetchUser(found.userId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+        val hasCustomName = firstName.isNotBlank() || lastName.isNotBlank()
+        val first =
+            firstName
+                .trim()
+                .ifEmpty { full?.firstName ?: found.name.substringBefore(' ').ifEmpty { found.name } }
+                .trim()
+                .ifEmpty { normalizedPhone }
+        val last =
+            if (hasCustomName) {
+                lastName.trim().ifEmpty { null }
+            } else {
+                full?.lastName ?: found.name.substringAfter(' ', "").ifEmpty { null }
+            }
+        val display = listOfNotNull(first, last).joinToString(" ")
+
+        var serverCopy: UserInfo? = null
+        var savedLocallyOnly = skipServerAdd
+        if (!skipServerAdd) {
+            try {
+                serverCopy = client.addContact(found.userId, first, last)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e.isMaxProfileLimited()) {
+                    savedLocallyOnly = true
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        val base = serverCopy ?: full ?: UserInfo(id = found.userId, name = display, phone = digits)
+        val resolved =
+            base.copy(
+                name = if (hasCustomName) display else (serverCopy?.name ?: display),
+                firstName = if (hasCustomName) first else (serverCopy?.firstName ?: first),
+                lastName = if (hasCustomName) last else (serverCopy?.lastName ?: last),
+                phone = base.phone ?: digits,
+                notContact = false,
+            )
+        if (savedLocallyOnly) {
+            pinLocalContact(resolved)
+        } else {
+            unpinLocalContact(resolved.id)
+        }
+        upsertContact(resolved)
+        return AddResolvedOutcome(savedLocallyOnly = savedLocallyOnly)
+    }
+
+    private data class ParsedPersonFio(
+        val core: Set<String>,
+        val patronymics: Set<String>,
+    )
+
+    private fun normalizePersonNameToken(raw: String): String {
+        val clean = raw.lowercase().replace('ё', 'е').trim('-')
+        return when (clean) {
+            "наталья" -> "наталия"
+            "софья" -> "софия"
+            "дарья" -> "дария"
+            "марья" -> "мария"
+            else -> clean
+        }
+    }
+
+    private fun isRussianPatronymicToken(token: String): Boolean =
+        token.length >= 5 &&
+            (token.endsWith("вна") || token.endsWith("вич") || token.endsWith("чна") || token.endsWith("ьич"))
+
+    private fun parsePersonNameTokens(vararg parts: String): ParsedPersonFio {
+        val core = LinkedHashSet<String>(3)
+        val patronymics = LinkedHashSet<String>(1)
+        for (part in parts) {
+            for (match in PERSON_NAME_TOKEN_REGEX.findAll(part)) {
+                val token = normalizePersonNameToken(match.value)
+                if (token.length < 2) continue
+                if (isRussianPatronymicToken(token)) {
+                    patronymics += token
+                } else {
+                    core += token
+                }
+            }
+        }
+        return ParsedPersonFio(core = core, patronymics = patronymics)
+    }
+
+    private fun findUniqueKnownUserByFio(
+        entry: SpreadsheetContactEntry,
+        normalizedPhone: String,
+        state: AppState,
+    ): UserInfo? {
+        val entryFio = parsePersonNameTokens(entry.displayName, entry.firstName, entry.lastName)
+        if (entryFio.core.size < 2) return null
+        val myId = state.account?.userId
+        val candidatesById = LinkedHashMap<Long, UserInfo>()
+        for (u in state.groupMembers.values) {
+            if (u.id != myId && !u.blocked) candidatesById[u.id] = u
+        }
+        for (c in state.contactsList) {
+            if (c.id != myId && !c.blocked) candidatesById[c.id] = c
+        }
+        var uniqueMatch: UserInfo? = null
+        for (candidate in candidatesById.values) {
+            val candNormPhone = candidate.phone?.let(::normalizeContactPhone).orEmpty()
+            if (candNormPhone.isNotEmpty() && candNormPhone != normalizedPhone) continue
+            val candFio = parsePersonNameTokens(candidate.name, candidate.firstName.orEmpty(), candidate.lastName.orEmpty())
+            if (candFio.core.size < 2 || !candFio.core.containsAll(entryFio.core)) continue
+            if (
+                entryFio.patronymics.isNotEmpty() &&
+                candFio.patronymics.isNotEmpty() &&
+                entryFio.patronymics.none { it in candFio.patronymics }
+            ) {
+                continue
+            }
+            if (uniqueMatch != null) return null
+            uniqueMatch = candidate
+        }
+        return uniqueMatch
+    }
+
+    /**
+     * Fallback used only after [lookupByPhone] returned [LookupResult.NotOnMax] (phone hidden by privacy):
+     * matches a group-chat participant whose MAX profile contains strictly `"Имя Отчество"` (no surname)
+     * when that `(Имя + Отчество)` pair is globally unique across all known participants.
+     */
+    private fun findUniqueKnownUserByGivenAndPatronymic(
+        entry: SpreadsheetContactEntry,
+        normalizedPhone: String,
+        state: AppState,
+    ): UserInfo? {
+        val entryFio = parsePersonNameTokens(entry.displayName, entry.firstName, entry.lastName)
+        if (entryFio.core.size < 2 || entryFio.patronymics.isEmpty()) return null
+        val myId = state.account?.userId
+        val candidatesById = LinkedHashMap<Long, UserInfo>()
+        for (u in state.groupMembers.values) {
+            if (u.id != myId && !u.blocked) candidatesById[u.id] = u
+        }
+        for (c in state.contactsList) {
+            if (c.id != myId && !c.blocked) candidatesById[c.id] = c
+        }
+        var uniqueSurnameLessMatch: UserInfo? = null
+        var sharedGivenAndPatronymicCount = 0
+        for (candidate in candidatesById.values) {
+            val candFio = parsePersonNameTokens(candidate.name, candidate.firstName.orEmpty(), candidate.lastName.orEmpty())
+            val sharesPatronymic = candFio.patronymics.any { it in entryFio.patronymics }
+            val sharesGivenName = candFio.core.any { it in entryFio.core }
+            if (sharesPatronymic && sharesGivenName) {
+                sharedGivenAndPatronymicCount++
+                if (sharedGivenAndPatronymicCount > 1) return null
+                val candNormPhone = candidate.phone?.let(::normalizeContactPhone).orEmpty()
+                val phoneOk = candNormPhone.isEmpty() || candNormPhone == normalizedPhone
+                val alreadyContact = state.contactsList.any { !it.notContact && it.id == candidate.id }
+                if (candFio.core.size == 1 && phoneOk && !alreadyContact) {
+                    uniqueSurnameLessMatch = candidate
+                }
+            }
+        }
+        return if (sharedGivenAndPatronymicCount == 1) uniqueSurnameLessMatch else null
+    }
+
+    private suspend fun enrichSingleNameContactFromSpreadsheet(
+        existing: UserInfo,
+        firstName: String,
+        lastName: String,
+        skipServerRename: Boolean,
+    ): Boolean {
+        val first = firstName.trim().ifEmpty { existing.firstName ?: existing.name }.trim()
+        val last = lastName.trim().ifEmpty { null } ?: return false
+        if (first.isEmpty()) return false
+        val display = "$first $last"
+        val enriched = existing.copy(name = display, firstName = first, lastName = last, notContact = false)
+        var limited = skipServerRename
+        if (!skipServerRename) {
+            try {
+                val updated = client.renameContact(existing.id, first, last)
+                if (updated != null) {
+                    unpinLocalContact(existing.id)
+                    upsertContact(updated.copy(phone = updated.phone ?: existing.phone))
+                    return false
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (e.isMaxProfileLimited()) {
+                    limited = true
+                }
+            }
+        }
+        pinLocalContact(enriched)
+        upsertContact(enriched)
+        return limited
+    }
+
+    /**
+     * Fallback after [lookupByPhone] returned [LookupResult.NotOnMax]: matches a group-chat
+     * participant who posted their exact spreadsheet [SpreadsheetContactEntry.email] in a shared
+     * group chat and whose profile name shares a given-name token with [entry].
+     */
+    private suspend fun findUniqueGroupSenderByEmail(
+        entry: SpreadsheetContactEntry,
+        normalizedPhone: String,
+        groupChats: List<Chat>,
+        groupMessagesByChatId: MutableMap<Long, List<Message>>,
+        state: AppState,
+    ): UserInfo? {
+        val targetEmail = entry.email.trim().lowercase()
+        if (targetEmail.length < 5 || !targetEmail.contains('@') || groupChats.isEmpty()) return null
+        val entryFio = parsePersonNameTokens(entry.displayName, entry.firstName, entry.lastName)
+        if (entryFio.core.isEmpty()) return null
+        val myId = state.account?.userId
+
+        val senderIds = LinkedHashSet<Long>(2)
+        for (groupChat in groupChats) {
+            var msgs =
+                groupMessagesByChatId.getOrPut(groupChat.id) {
+                    val cached = localMessages(groupChat.id)
+                    cached.ifEmpty {
+                        try {
+                            client
+                                .fetchHistory(groupChat.id, fromTime = nowMillis(), count = 100)
+                                .also { fetched ->
+                                    if (fetched.isNotEmpty() && !state.demoMode) {
+                                        withContext(ioDispatcher) { messageCache.save(groupChat.id, fetched) }
+                                    }
+                                }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    }
+                }
+            for (msg in msgs) {
+                if (msg.senderId == myId || msg.senderId == 0L) continue
+                if (msg.text.contains(targetEmail, ignoreCase = true)) {
+                    senderIds += msg.senderId
+                }
+            }
+            if (senderIds.isEmpty() && !state.demoMode) {
+                val hits =
+                    try {
+                        client.searchMessages(chatId = groupChat.id, query = targetEmail)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                for (hit in hits) {
+                    val msg = hit.message
+                    if (msg.senderId == myId || msg.senderId == 0L) continue
+                    if (msg.text.contains(targetEmail, ignoreCase = true)) {
+                        senderIds += msg.senderId
+                    }
+                }
+            }
+            if (senderIds.isEmpty() && !state.demoMode && msgs.isNotEmpty() && msgs.size < 350) {
+                var oldestTime = msgs.minOf { it.time }
+                val combined = ArrayList<Message>(msgs.size + 200)
+                combined.addAll(msgs)
+                val seenIds = combined.mapNotNullTo(HashSet()) { it.id }
+                repeat(3) {
+                    val older =
+                        try {
+                            client.fetchHistory(groupChat.id, fromTime = oldestTime - 1L, count = 100)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            emptyList()
+                        }
+                    if (older.isEmpty()) return@repeat
+                    var addedOlder = false
+                    for (m in older) {
+                        if (m.id == null || seenIds.add(m.id)) {
+                            combined += m
+                            addedOlder = true
+                        }
+                    }
+                    val minFetched = older.minOf { it.time }
+                    if (!addedOlder || minFetched >= oldestTime) return@repeat
+                    oldestTime = minFetched
+                    for (m in older) {
+                        if (m.senderId == myId || m.senderId == 0L) continue
+                        if (m.text.contains(targetEmail, ignoreCase = true)) {
+                            senderIds += m.senderId
+                        }
+                    }
+                    if (senderIds.isNotEmpty() || older.size < 50) return@repeat
+                }
+                msgs = combined
+                groupMessagesByChatId[groupChat.id] = msgs
+            }
+        }
+        if (senderIds.isEmpty()) return null
+
+        var uniqueCandidate: UserInfo? = null
+        for (senderId in senderIds) {
+            val alreadyContact = state.contactsList.any { !it.notContact && it.id == senderId }
+            if (alreadyContact) continue
+            val candidate =
+                state.groupMembers[senderId]
+                    ?: try {
+                        client.fetchUser(senderId)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    ?: continue
+            if (candidate.blocked) continue
+            val candNormPhone = candidate.phone?.let(::normalizeContactPhone).orEmpty()
+            if (candNormPhone.isNotEmpty() && candNormPhone != normalizedPhone) continue
+            val candFio = parsePersonNameTokens(candidate.name, candidate.firstName.orEmpty(), candidate.lastName.orEmpty())
+            if (candFio.core.none { it in entryFio.core }) continue
+            if (
+                entryFio.patronymics.isNotEmpty() &&
+                candFio.patronymics.isNotEmpty() &&
+                candFio.patronymics.none { it in entryFio.patronymics }
+            ) {
+                continue
+            }
+            if (uniqueCandidate != null) return null
+            uniqueCandidate = candidate
+        }
+        return uniqueCandidate
+    }
+
+    private fun shortWindowWaitMillis(): Long {
+        val now = nowMillis()
+        while (phoneLookupTimes.isNotEmpty() && now - phoneLookupTimes.first() > LOOKUP_LONG_WINDOW_MS) {
+            phoneLookupTimes.removeFirst()
+        }
+        if (phoneLookupTimes.size >= LOOKUP_MAX_PER_LONG) return 0L
+        val recentShort = phoneLookupTimes.filter { now - it <= LOOKUP_SHORT_WINDOW_MS }
+        if (recentShort.size < LOOKUP_MAX_PER_SHORT) return 0L
+        val oldestBlocking = recentShort[recentShort.size - LOOKUP_MAX_PER_SHORT]
+        return (LOOKUP_SHORT_WINDOW_MS - (now - oldestBlocking) + 100L).coerceAtLeast(0L)
+    }
+
+    /** Loads our own public/invite profile link if [Account.link] wasn't populated yet. */
+    fun ensureAccountLink() {
+        val current = _state.value.account
+        if (current != null && !current.link.isNullOrBlank()) return
+        viewModelScope.launch {
+            val account = _state.value.account ?: return@launch
+            if (!account.link.isNullOrBlank()) return@launch
+            val fetched =
+                try {
+                    client.fetchUser(account.userId)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+            val link = fetched?.link?.takeIf { it.isNotBlank() } ?: return@launch
+            _state.update { s ->
+                val acc = s.account
+                if (acc != null && acc.userId == account.userId) s.copy(account = acc.copy(link = link)) else s
+            }
+        }
+    }
+
     /** «Изменить контакт»: our own name for [user]. Shows at once; reverts if refused. */
     fun renameContact(
         user: UserInfo,
@@ -2248,15 +3038,32 @@ class AppViewModel(
         val last = lastName.trim().ifEmpty { null }
         if (first.isEmpty()) return
         val renamed = user.copy(name = listOfNotNull(first, last).joinToString(" "), firstName = first, lastName = last)
+        val wasLocal = localAddedContacts[user.id]
+        val wasPinned = pinnedLocalContacts[user.id]
+        if (wasLocal != null) localAddedContacts[user.id] = renamed
+        if (wasPinned != null) pinLocalContact(renamed)
         showUser(renamed)
         viewModelScope.launch {
             try {
-                client.renameContact(user.id, first, last)?.let(::showUser)
+                client.renameContact(user.id, first, last)?.let { updated ->
+                    unpinLocalContact(user.id)
+                    if (user.id in localAddedContacts) localAddedContacts[user.id] = updated
+                    showUser(updated)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                showUser(user)
-                _state.update { it.copy(notice = e.message ?: "Не удалось изменить контакт") }
+                val keepLocally =
+                    e.isMaxProfileLimited() ||
+                        (wasPinned != null && e.message?.contains("contact.not.found", ignoreCase = true) == true)
+                if (keepLocally) {
+                    if (wasPinned == null) pinLocalContact(renamed)
+                } else {
+                    if (wasLocal != null) localAddedContacts[user.id] = wasLocal
+                    if (wasPinned != null) pinLocalContact(wasPinned)
+                    showUser(user)
+                    _state.update { it.copy(notice = e.message ?: "Не удалось изменить контакт") }
+                }
             }
         }
     }
@@ -2264,6 +3071,8 @@ class AppViewModel(
     /** «Удалить контакт»: off the Contacts tab (the dialog stays). Optimistic; back if refused. */
     fun removeContact(user: UserInfo) {
         val before = _state.value.contactsList
+        val wasLocal = localAddedContacts.remove(user.id)
+        val wasPinned = unpinLocalContact(user.id)
         _state.update { s -> s.copy(contactsList = s.contactsList.filterNot { it.id == user.id }) }
         viewModelScope.launch {
             try {
@@ -2272,21 +3081,30 @@ class AppViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                _state.update { s ->
-                    s.copy(
-                        contactsList = if (s.contactsList.none { it.id == user.id }) before else s.contactsList,
-                        notice = e.message ?: "Не удалось удалить контакт",
-                    )
+                val removedLocalOnly =
+                    wasPinned != null &&
+                        (e.isMaxProfileLimited() || e.message?.contains("contact.not.found", ignoreCase = true) == true)
+                if (removedLocalOnly) {
+                    _state.update { it.copy(notice = "Контакт удалён") }
+                } else {
+                    if (wasLocal != null) localAddedContacts[user.id] = wasLocal
+                    if (wasPinned != null) pinLocalContact(wasPinned)
+                    _state.update { s ->
+                        s.copy(
+                            contactsList = if (s.contactsList.none { it.id == user.id }) before else s.contactsList,
+                            notice = e.message ?: "Не удалось удалить контакт",
+                        )
+                    }
                 }
             }
         }
     }
 
     /** Puts [user]'s name wherever it shows: their page, the contacts, the dialog's title. Only the name: the rest of an open page stays. */
-    private fun showUser(user: UserInfo) {
+    internal fun showUser(user: UserInfo) {
         val myId = _state.value.account?.userId
 
-        fun retitle(c: Chat) = if (myId != null && c.isDialog && c.id == (myId xor user.id) && c.id != 0L) c.copy(title = user.name) else c
+        fun retitle(c: Chat) = c.retitleIfDialogWith(myId, user.id, user.name)
         _state.update { s ->
             s.copy(
                 viewingUser =
@@ -2338,7 +3156,7 @@ class AppViewModel(
     }
 
     /** Puts [chat] wherever it is shown (list, open chat, info page), keeping what the server's copy lacks (mute, pin). */
-    private fun showChat(chat: Chat) {
+    internal fun showChat(chat: Chat) {
         fun over(old: Chat) = chat.copy(muted = old.muted, favIndex = old.favIndex, pinnedMessage = chat.pinnedMessage ?: old.pinnedMessage)
         _state.update { s ->
             s.copy(
@@ -2350,8 +3168,8 @@ class AppViewModel(
     }
 
     // Device address book (pushed in from the UI, which owns the READ_CONTACTS flow).
-    private var deviceContacts: List<DeviceContact> = emptyList()
-    private var lastSearchQuery: String = ""
+    internal var deviceContacts: List<DeviceContact> = emptyList()
+    internal var lastSearchQuery: String = ""
 
     /** The new-chat picker supplies the loaded address book; re-rank if a query is live. */
     fun setDeviceContacts(list: List<DeviceContact>) {
@@ -2370,18 +3188,21 @@ class AppViewModel(
             _state.update { it.copy(searchResults = emptyList(), searching = false) }
             return
         }
-        val myId = _state.value.account?.userId
         val s = _state.value
+        val myId = s.account?.userId
         // 1) Server contacts matching the query, ones with an existing chat ranked first.
         val serverLocal =
             if (myId == null) {
                 emptyList()
             } else {
-                s.contactsList
-                    .filter { it.name.contains(q, ignoreCase = true) }
-                    .map { u -> u to client.dialogChatId(myId, u.id) }
-                    .sortedByDescending { (_, cid) -> s.chats.any { it.id == cid } }
-                    .map { (u, cid) -> SearchResult(cid, u.name, u.avatarUrl, isDialog = true) }
+                val chatIds = s.chats.mapTo(HashSet()) { it.id }
+                val (existing, newDialogs) =
+                    s.contactsList
+                        .asSequence()
+                        .filter { it.name.contains(q, ignoreCase = true) }
+                        .map { u -> SearchResult(client.dialogChatId(myId, u.id), u.name, u.avatarUrl, isDialog = true) }
+                        .partition { it.chatId in chatIds }
+                existing + newDialogs
             }
         // 2) Address-book contacts. We dedup only by NAME (not phone): a person saved
         // under a different name in Max vs. the address book must still be findable by
@@ -2402,14 +3223,34 @@ class AppViewModel(
                         subtitle = c.phone,
                     )
                 }
-        _state.update { it.copy(searchResults = (serverLocal + book).distinctBy { r -> r.chatId }, searching = true, searchMarker = null) }
+        val bookPhones = book.mapNotNullTo(HashSet()) { r -> r.phone?.let(::normalizeContactPhone) }
+        val sheetContacts =
+            s.spreadsheet
+                ?.extractContacts()
+                .orEmpty()
+                .filter { entry ->
+                    (entry.displayName.contains(q, ignoreCase = true) || entry.subtitle.contains(q, ignoreCase = true)) &&
+                        entry.displayName.lowercase() !in serverNames &&
+                        normalizeContactPhone(entry.phone) !in bookPhones
+                }.map { entry ->
+                    SearchResult(
+                        chatId = -(entry.phone.filter(Char::isDigit).toLongOrNull() ?: entry.phone.hashCode().toLong()),
+                        title = entry.displayName,
+                        avatarUrl = null,
+                        isDialog = true,
+                        phone = entry.phone,
+                        subtitle = entry.subtitle,
+                    )
+                }
+        val localCombined = (serverLocal + book + sheetContacts).distinctBy { r -> r.chatId }
+        _state.update { it.copy(searchResults = localCombined, searching = true, searchMarker = null) }
         viewModelScope.launch {
             // 3) Public search (channels etc.) ranked last.
             val remote = runCatching { client.searchChats(q) }.getOrNull()
             if (lastSearchQuery == q) {
                 _state.update {
                     it.copy(
-                        searchResults = (serverLocal + book + remote?.results.orEmpty()).distinctBy { r -> r.chatId },
+                        searchResults = (localCombined + remote?.results.orEmpty()).distinctBy { r -> r.chatId },
                         searchMarker = remote?.marker,
                         searching = false,
                     )
@@ -2419,7 +3260,7 @@ class AppViewModel(
     }
 
     // The query of the latest «СООБЩЕНИЯ» search, so a slow answer to an older one is dropped.
-    private var messageSearchQuery = ""
+    internal var messageSearchQuery = ""
 
     /** «СООБЩЕНИЯ» of the chat-list search: [query] across all chats (CHAT_SEARCH). The caller debounces. */
     fun searchAllMessages(query: String) {
@@ -2471,7 +3312,7 @@ class AppViewModel(
     }
 
     // The query of the latest in-chat search, so a slow answer to an older one is dropped.
-    private var chatSearchQuery = ""
+    internal var chatSearchQuery = ""
 
     /** The open chat's in-chat search on the server (its loaded messages are searched by the screen itself). */
     fun searchOpenChat(query: String) {
@@ -2508,7 +3349,7 @@ class AppViewModel(
      * (the cached tail and the unread divider depend on it), so this pages rather than
      * jumping to a window around the hit.
      */
-    private suspend fun pageBackTo(
+    internal suspend fun pageBackTo(
         chat: Chat,
         target: Message,
     ) {
@@ -2590,20 +3431,24 @@ class AppViewModel(
         }
     }
 
-    /** Saves the media currently shown in the viewer to the device's Downloads. */
-    fun downloadCurrentMedia() {
-        val v = _state.value.mediaViewer ?: return
-        val url = v.url ?: return
-        // The platform reports its own outcome (a toast); nothing here needs the result.
-        launchBusyless { downloadToDevice(url, suggestedMediaName(v), if (v.isVideo) "video/mp4" else "image/jpeg") }
+    private inline fun withCurrentViewerMedia(action: (url: String, fileName: String, mime: String) -> Unit) {
+        val viewer = _state.value.mediaViewer ?: return
+        val url = viewer.url ?: return
+        action(url, suggestedMediaName(viewer), if (viewer.isVideo) "video/mp4" else "image/jpeg")
     }
 
+    /** Saves the media currently shown in the viewer to the device's Downloads. */
+    fun downloadCurrentMedia() =
+        withCurrentViewerMedia { url, fileName, mime ->
+            // The platform reports its own outcome (a toast); nothing here needs the result.
+            launchBusyless { downloadToDevice(url, fileName, mime) }
+        }
+
     /** Shares the media currently shown in the viewer to other apps (Android share sheet). */
-    fun shareCurrentMedia() {
-        val v = _state.value.mediaViewer ?: return
-        val url = v.url ?: return
-        shareMediaToOtherApps(url, suggestedMediaName(v), if (v.isVideo) "video/mp4" else "image/jpeg")
-    }
+    fun shareCurrentMedia() =
+        withCurrentViewerMedia { url, fileName, mime ->
+            shareMediaToOtherApps(url, fileName, mime)
+        }
 
     /** Forwards the source message of the media currently shown to a chat (picker). */
     fun forwardCurrentMedia() {
@@ -2612,7 +3457,7 @@ class AppViewModel(
         startForward(source)
     }
 
-    private fun suggestedMediaName(v: MediaViewer): String {
+    internal fun suggestedMediaName(v: MediaViewer): String {
         val ts = nowMillis()
         return if (v.isVideo) "video_$ts.mp4" else "photo_$ts.jpg"
     }
@@ -2630,7 +3475,7 @@ class AppViewModel(
         }
 
     /** Reconstructs ✓✓ on loaded history: our messages the other side has already read. */
-    private fun withReadMarks(
+    internal fun withReadMarks(
         messages: List<Message>,
         chat: Chat,
     ): List<Message> {
@@ -2665,28 +3510,31 @@ class AppViewModel(
     }
 
     /** Prepends the page of history before the oldest loaded message; false when there was none. */
-    private suspend fun fetchOlderPage(chat: Chat): Boolean {
+    internal suspend fun fetchOlderPage(chat: Chat): Boolean {
         val oldest = _state.value.messages.firstOrNull() ?: return false
         val older = client.fetchHistory(chat.id, fromTime = oldest.time, count = 50)
-        val existingIds =
-            _state.value.messages
-                .mapNotNull { it.id }
-                .toSet()
         // Only a page with nothing older than our oldest is the end; one that brought only
         // messages we already hold is not.
-        val anyOlder = older.any { it.time < oldest.time }
-        val fresh =
-            withReadMarks(
-                older.filter { it.time < oldest.time && (it.id == null || it.id !in existingIds) },
-                chat,
+        val page = withReadMarks(older.filter { it.time < oldest.time }, chat)
+        _state.update { state ->
+            if (state.currentChat?.id != chat.id) return@update state
+            val existingIds = state.messages.mapNotNullTo(HashSet()) { it.id }
+            val fresh = page.filter { it.id == null || existingIds.add(it.id) }
+            state.copy(
+                messages = if (fresh.isEmpty()) state.messages else mergeMessagesByTime(fresh, state.messages),
+                noMoreOlder = page.isEmpty(),
             )
-        _state.update { it.copy(messages = fresh + it.messages, noMoreOlder = !anyOlder) }
-        return anyOlder
+        }
+        return page.isNotEmpty() && _state.value.currentChat?.id == chat.id
     }
 
     /** Resolves a phone number to a Max user and opens a dialog with them. */
     fun startChatByPhone(phone: String) {
-        val normalized = "+" + phone.filter { it.isDigit() }
+        val normalized = normalizeContactPhone(phone)
+        if (normalized.isEmpty()) {
+            _state.update { it.copy(notice = "Введите номер телефона") }
+            return
+        }
         val myId = _state.value.account?.userId ?: return
         viewModelScope.launch {
             _state.update { it.copy(busy = true) }
@@ -2698,8 +3546,13 @@ class AppViewModel(
                     _state.update { it.copy(notice = "У этого контакта нет аккаунта MAX") }
                 is LookupResult.Ok -> {
                     val found = result.user
-                    runCatching { client.addContact(found.userId, found.name) }
-                    _state.update { it.copy(contacts = it.contacts + (found.userId to found.name)) }
+                    val addedOk = runCatching { client.addContact(found.userId, found.name) }.isSuccess
+                    if (addedOk) {
+                        val existing = _state.value.contactsList.firstOrNull { it.id == found.userId }
+                        upsertContact(existing ?: UserInfo(id = found.userId, name = found.name, phone = normalized.removePrefix("+")))
+                    } else {
+                        _state.update { it.copy(contacts = it.contacts + (found.userId to found.name)) }
+                    }
                     openChat(
                         Chat(
                             id = client.dialogChatId(myId, found.userId),
@@ -2777,7 +3630,7 @@ class AppViewModel(
      * done — callers that need the fresh list (following an invite link, say) must be
      * able to await it rather than read the state a moment too early.
      */
-    private suspend fun resync() {
+    internal suspend fun resync() {
         val token = prefs.token ?: return
         // The server allows sync (op 19) only ONCE per connection, so this
         // re-establishes a fresh session. It also recovers a dropped connection.
@@ -2793,20 +3646,59 @@ class AppViewModel(
      * Puts a sync's result into the state the same way on every path (first sync, reconnect, pull-to-refresh), so
      * what the server holds (pins and mutes among it) reads back alike everywhere; [extra] adds a path's own changes.
      */
-    private fun applySync(
+    internal fun applySync(
         result: SyncResult,
         extra: (AppState) -> AppState = { it },
     ) {
         // The server rolls the login token on each sync: persist it so it doesn't expire between launches.
         result.refreshedToken?.let { if (it != prefs.token) prefs.token = it }
         prefs.userId = result.account.userId
+        if (!_state.value.demoMode && pinnedContactsLoadedForUid != result.account.userId) {
+            pinnedContactsLoadedForUid = result.account.userId
+            cache.loadPinnedContacts(result.account.userId).forEach { u ->
+                if (!u.blocked && u.id != result.account.userId) {
+                    val clean = u.copy(notContact = false)
+                    pinnedLocalContacts.putIfAbsent(clean.id, clean)
+                    localAddedContacts[clean.id] = clean
+                }
+            }
+        }
+        var pinnedChanged = false
+        result.peers.forEach { (id, peer) ->
+            val pinned = pinnedLocalContacts[id] ?: return@forEach
+            if (peer.blocked) {
+                pinnedLocalContacts.remove(id)
+                localAddedContacts.remove(id)
+                pinnedChanged = true
+            } else {
+                val refreshed = mergePinnedWithServer(pinned, peer)
+                pinnedLocalContacts[id] = refreshed
+                localAddedContacts[id] = refreshed
+            }
+        }
+        if (pinnedChanged) persistPinnedContactsSnapshot()
+        val mergedContactsList = withLocalContacts(result.contactsList, result.peers.keys)
+        val mergedContactNames = withLocalContactNames(result.contacts)
+        val pinnedDialogTitles =
+            if (pinnedLocalContacts.isEmpty()) {
+                withLocalPins(result.chats)
+            } else {
+                withLocalPins(result.chats).map { chat ->
+                    var current = chat
+                    for ((peerId, pinned) in pinnedLocalContacts) {
+                        current = current.retitleIfDialogWith(result.account.userId, peerId, pinned.name)
+                    }
+                    current
+                }
+            }
         _state.update {
             extra(
                 it.copy(
-                    account = result.account,
-                    chats = withLocalPins(result.chats),
-                    contacts = result.contacts,
-                    contactsList = result.contactsList,
+                    account = result.account.copy(link = result.account.link ?: it.account?.link),
+                    chats = pinnedDialogTitles,
+                    contacts = mergedContactNames,
+                    contactsList = mergedContactsList,
+                    groupMembers = mergeGroupMembersMap(it.groupMembers, result.peers.values),
                     onlineUsers = result.online,
                     presence = result.presence,
                     privacy = result.privacy,
@@ -2817,6 +3709,102 @@ class AppViewModel(
                     syncedOnce = true,
                 ),
             )
+        }
+        if (restoredContactIds.isNotEmpty() && !_state.value.demoMode) {
+            val toVerify = restoredContactIds.filterNot { it in pinnedLocalContacts }
+            restoredContactIds.clear()
+            if (toVerify.isNotEmpty()) {
+                viewModelScope.launch {
+                    val fetched = runCatching { client.fetchUsers(toVerify) }.getOrDefault(emptyList())
+                    if (fetched.isNotEmpty()) {
+                        val removed = fetched.filter { (it.notContact && it.id !in pinnedLocalContacts) || it.blocked }
+                        val active = fetched.filter { !it.notContact && !it.blocked }
+                        removed.forEach {
+                            if (it.blocked) unpinLocalContact(it.id)
+                            localAddedContacts.remove(it.id)
+                        }
+                        active.forEach { localAddedContacts[it.id] = it }
+                        val removedIds = removed.mapTo(HashSet()) { it.id }
+                        val activeById = active.associateBy { it.id }
+                        _state.update { s ->
+                            s.copy(
+                                contactsList =
+                                    s.contactsList
+                                        .filterNot { it.id in removedIds }
+                                        .map { activeById[it.id] ?: it }
+                                        .sortedBy { it.name.lowercase() },
+                                contacts = s.contacts + active.associate { it.id to it.name },
+                                groupMembers = s.groupMembers + removed.associateBy { it.id },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        if (!_state.value.demoMode) {
+            val missingPresenceIds =
+                mergedContactsList
+                    .asSequence()
+                    .map { it.id }
+                    .filter { it != result.account.userId && it !in result.presence }
+                    .distinct()
+                    .toList()
+            val serverCoveredIds = result.peers.keys + result.contactsList.map { it.id }
+            val pinnedWithoutAvatarIds =
+                pinnedLocalContacts.values
+                    .filter { it.avatarUrl == null && it.id !in serverCoveredIds }
+                    .map { it.id }
+            if (missingPresenceIds.isNotEmpty() || pinnedWithoutAvatarIds.isNotEmpty()) {
+                viewModelScope.launch {
+                    if (missingPresenceIds.isNotEmpty()) {
+                        val extraPresence = runCatching { client.fetchPresence(missingPresenceIds) }.getOrDefault(emptyMap())
+                        if (extraPresence.isNotEmpty()) {
+                            val extraOnline = extraPresence.filterValues { it.online }.keys
+                            _state.update { s ->
+                                s.copy(
+                                    presence = extraPresence + s.presence,
+                                    onlineUsers = s.onlineUsers + extraOnline,
+                                )
+                            }
+                        }
+                    }
+                    if (pinnedWithoutAvatarIds.isNotEmpty()) {
+                        val fetchedPinned = runCatching { client.fetchUsers(pinnedWithoutAvatarIds) }.getOrDefault(emptyList())
+                        if (fetchedPinned.isNotEmpty()) {
+                            var updatedAny = false
+                            val refreshedById = HashMap<Long, UserInfo>(fetchedPinned.size)
+                            for (serverUser in fetchedPinned) {
+                                val currentPinned = pinnedLocalContacts[serverUser.id] ?: continue
+                                if (serverUser.blocked) {
+                                    pinnedLocalContacts.remove(serverUser.id)
+                                    localAddedContacts.remove(serverUser.id)
+                                    updatedAny = true
+                                } else {
+                                    val merged = mergePinnedWithServer(currentPinned, serverUser)
+                                    if (merged != currentPinned) {
+                                        pinnedLocalContacts[serverUser.id] = merged
+                                        localAddedContacts[serverUser.id] = merged
+                                        refreshedById[serverUser.id] = merged
+                                        updatedAny = true
+                                    }
+                                }
+                            }
+                            if (updatedAny) {
+                                persistPinnedContactsSnapshot()
+                                _state.update { s ->
+                                    s.copy(
+                                        contactsList =
+                                            s.contactsList
+                                                .filterNot { it.id !in pinnedLocalContacts && it.id in pinnedWithoutAvatarIds }
+                                                .map { refreshedById[it.id] ?: it }
+                                                .sortedBy { it.name.lowercase() },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2864,449 +3852,6 @@ class AppViewModel(
      * whole batch behind one spinner until every byte is up. A single failed item
      * no longer costs the whole batch: whatever uploaded is still sent, and the
      * rest stays behind as a failed bubble that [retrySend] can pick up.
-     */
-    fun sendMedia(
-        items: List<PickedMedia>,
-        caption: String,
-    ) {
-        val chat = _state.value.currentChat ?: return
-        val myId = _state.value.account?.userId ?: return
-        if (items.isEmpty()) return
-        val replyToId = _state.value.replyingTo?.id
-        // A message can only carry so many attachments (the official client caps it
-        // with a server-set `max-attach-count`, 10 by default), so a bigger pick goes
-        // out as several messages. The caption rides on the first one.
-        val sends =
-            items.chunked(MAX_ATTACHES_PER_MESSAGE).mapIndexed { chunkIndex, chunk ->
-                OutgoingSend(
-                    chatId = chat.id,
-                    cid = nextCid(),
-                    caption = if (chunkIndex == 0) caption.trim() else "",
-                    replyToId = if (chunkIndex == 0) replyToId else null,
-                    items = chunk,
-                )
-            }
-        sends.forEach { send -> outgoing[send.cid] = send }
-        _state.update { st ->
-            st.copy(
-                replyingTo = null,
-                pendingSends =
-                    sends.fold(st.pendingSends) { acc, send ->
-                        acc.plusPending(
-                            chat.id,
-                            Message(
-                                id = null,
-                                cid = send.cid,
-                                chatId = send.chatId,
-                                senderId = myId,
-                                text = send.caption,
-                                time = send.cid,
-                                pending = send.items.map { PendingAttach(it.content.previewModel, it.kind) },
-                            ),
-                        )
-                    },
-            )
-        }
-        startSend(sends)
-    }
-
-    /**
-     * Drops a pending send: cancels its upload if one is running, and takes the
-     * bubble off the chat. The way out of a send that won't go through.
-     */
-    fun discardPendingSend(message: Message) {
-        val cid = message.cid ?: return
-        if (message.id != null) return // a delivered message isn't ours to discard
-        activeSends.remove(cid)?.cancel()
-        outgoing.remove(cid)
-        _state.update {
-            it.copy(
-                pendingSends = it.pendingSends.minusPending(message.chatId, cid),
-                sendingAttachment = activeSends.isNotEmpty(),
-            )
-        }
-    }
-
-    /**
-     * Sends a finished recording as a voice message.
-     *
-     * Uses the same optimistic bubble as any other attachment, so it appears at once
-     * with a progress ring and can be retried or discarded if the upload fails.
-     */
-    fun sendVoice(recorded: RecordedVoice) =
-        sendSolo(
-            SoloRecording(
-                content = recorded.content,
-                durationSeconds = recorded.durationSeconds,
-                isVideoNote = false,
-            ),
-        )
-
-    /**
-     * Sends [media] as a round video message rather than a plain video attachment.
-     */
-    fun sendVideoNote(media: PickedMedia) =
-        sendSolo(
-            SoloRecording(
-                content = media.content,
-                // The camera capture doesn't report a length; the server and the
-                // receiving client can work it out from the file.
-                durationSeconds = 0,
-                isVideoNote = true,
-            ),
-        )
-
-    private fun sendSolo(recording: SoloRecording) {
-        val chat = _state.value.currentChat ?: return
-        val myId = _state.value.account?.userId ?: return
-        val send =
-            OutgoingSend(
-                chatId = chat.id,
-                cid = nextCid(),
-                caption = "",
-                replyToId = _state.value.replyingTo?.id,
-                items = emptyList(),
-                solo = recording,
-            )
-        outgoing[send.cid] = send
-        _state.update {
-            it.copy(
-                replyingTo = null,
-                pendingSends =
-                    it.pendingSends.plusPending(
-                        chat.id,
-                        Message(
-                            id = null,
-                            cid = send.cid,
-                            chatId = send.chatId,
-                            senderId = myId,
-                            text = "",
-                            time = send.cid,
-                            // Its own thumbnail-less pending entry: the bubble shows a
-                            // ring while the clip goes up.
-                            pending = listOf(PendingAttach(preview = null, kind = PickedKind.FILE)),
-                        ),
-                    ),
-            )
-        }
-        startSend(listOf(send))
-    }
-
-    /**
-     * Retries a bubble whose attachments failed. Items that had already uploaded are
-     * not sent up again, and the original cid is reused so a send the server did
-     * receive (but never acknowledged to us) is deduplicated rather than doubled.
-     */
-    fun retrySend(message: Message) {
-        val cid = message.cid ?: return
-        val send = outgoing[cid] ?: return
-        if (cid in activeSends) return // already on its way
-        mapPending(send.chatId, cid) { m ->
-            m.copy(
-                pending =
-                    m.pending.mapIndexed { i, p ->
-                        if (send.attaches.getOrNull(i) == null) {
-                            p.copy(state = UploadState.QUEUED, progress = 0f)
-                        } else {
-                            p
-                        }
-                    },
-            )
-        }
-        _state.update { it.copy(error = null) }
-        startSend(listOf(send))
-    }
-
-    /**
-     * Runs [sends] one after another in a single job, so uploads take turns on the
-     * connection instead of fighting over it, and any of their bubbles can cancel it.
-     */
-    private fun startSend(sends: List<OutgoingSend>) {
-        val queue = sends.filter { it.cid !in activeSends }
-        if (queue.isEmpty()) return
-        // LAZY: the job must be registered before it runs, or a fast completion would
-        // tidy up entries that hadn't been added yet.
-        val job =
-            viewModelScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    queue.forEach { send -> performSend(send) }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    _state.update { it.copy(error = e.message ?: "Ошибка отправки") }
-                } finally {
-                    queue.forEach { activeSends.remove(it.cid) }
-                    _state.update { it.copy(sendingAttachment = activeSends.isNotEmpty()) }
-                }
-            }
-        queue.forEach { activeSends[it.cid] = job }
-        _state.update { it.copy(sendingAttachment = true) }
-        job.start()
-    }
-
-    /** Uploads whatever [send] still needs, then delivers it. */
-    private suspend fun performSend(send: OutgoingSend) {
-        send.solo?.let { recording ->
-            performSoloSend(send, recording)
-            return
-        }
-        var failed = 0
-        send.items.forEachIndexed { index, media ->
-            if (send.attaches[index] != null) return@forEachIndexed // already up
-            updatePending(send.chatId, send.cid, index) {
-                it.copy(state = UploadState.UPLOADING, progress = 0f)
-            }
-            // Progress arrives per written buffer; only meaningful steps are
-            // published, so a big file doesn't cause a state update per chunk.
-            val onProgress: (Float) -> Unit = { fraction ->
-                updatePending(send.chatId, send.cid, index) { p ->
-                    if (fraction - p.progress >= PROGRESS_STEP || fraction >= 1f) {
-                        p.copy(progress = fraction)
-                    } else {
-                        p
-                    }
-                }
-            }
-            try {
-                send.attaches[index] =
-                    when (media.kind) {
-                        PickedKind.PHOTO ->
-                            client.uploadPhoto(media.content, media.fileName, media.mime, onProgress = onProgress)
-                        PickedKind.VIDEO ->
-                            client.uploadVideo(media.content, media.fileName, media.mime, onProgress)
-                        PickedKind.FILE ->
-                            client.uploadFile(media.content, media.fileName, media.mime, onProgress)
-                    }
-                updatePending(send.chatId, send.cid, index) {
-                    it.copy(state = UploadState.DONE, progress = 1f)
-                }
-            } catch (e: CancellationException) {
-                // Discarded mid-upload: stop here rather than working through the rest.
-                throw e
-            } catch (e: Throwable) {
-                // One bad item must not sink the others.
-                failed++
-                ratePrompt.recordProblem(nowMillis())
-                updatePending(send.chatId, send.cid, index) { it.copy(state = UploadState.FAILED) }
-            }
-        }
-        val ready = send.attaches.filterNotNull()
-        if (ready.isEmpty()) {
-            // Nothing made it: the bubble stays, showing what failed.
-            _state.update { it.copy(error = "Не удалось загрузить вложения") }
-            return
-        }
-        val sent =
-            try {
-                deliver(send, ready, send.cid, send.caption)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                // Uploaded, but the message itself didn't go out — the bubble has
-                // to say so rather than showing finished rings. The attaches are
-                // kept, so a retry goes straight to sending.
-                markPendingFailed(send.chatId, send.cid)
-                throw e
-            }
-        finishSend(send, sent, failed)
-    }
-
-    /**
-     * Sends a recording, briefly retrying a refusal.
-     *
-     * A freshly uploaded clip is refused for a moment while the server finishes with
-     * it, and it doesn't announce when it's done — so the send is attempted again a
-     * couple of times with a short backoff. That is fast when the clip is already
-     * usable, and it is what the user was otherwise doing by hand. Three attempts at
-     * most: a genuine rejection should surface rather than hide behind retries.
-     *
-     * Every attempt reuses the same cid, so a send the server did receive is
-     * deduplicated rather than doubled.
-     */
-    private suspend fun deliverSolo(
-        send: OutgoingSend,
-        attach: OutAttach,
-    ): List<Message> {
-        var last: Throwable? = null
-        for (attempt in 0 until VOICE_SEND_ATTEMPTS) {
-            if (attempt > 0) delay(voiceSendRetryDelayMs * attempt)
-            try {
-                return deliver(send, listOf(attach), send.cid, caption = "")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                last = e
-                // Printed so the reason a fresh recording is refused can be read off
-                // logcat (`./dev.sh logs`). If it turns out not to be the server still
-                // ingesting the clip, this ladder is the wrong fix and should go.
-                println("Avenarius: voice send attempt ${attempt + 1} refused: ${e.message}")
-            }
-        }
-        throw last ?: IllegalStateException("Не удалось отправить голосовое сообщение")
-    }
-
-    /** Uploads a recording (if it isn't up already) and sends it. */
-    private suspend fun performSoloSend(
-        send: OutgoingSend,
-        recording: SoloRecording,
-    ) {
-        updatePending(send.chatId, send.cid, 0) { it.copy(state = UploadState.UPLOADING, progress = 0f) }
-        val attach =
-            send.soloAttach ?: run {
-                val onProgress: (Float) -> Unit = { fraction ->
-                    updatePending(send.chatId, send.cid, 0) { p ->
-                        if (fraction - p.progress >= PROGRESS_STEP || fraction >= 1f) {
-                            p.copy(progress = fraction)
-                        } else {
-                            p
-                        }
-                    }
-                }
-                try {
-                    if (recording.isVideoNote) {
-                        client.uploadVideoNote(recording.content, recording.durationSeconds, onProgress)
-                    } else {
-                        client.uploadVoice(recording.content, recording.durationSeconds, onProgress)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    markPendingFailed(send.chatId, send.cid)
-                    throw e
-                }
-            }
-        // Kept, so a retry after a failed send doesn't upload the clip again.
-        send.soloAttach = attach
-        updatePending(send.chatId, send.cid, 0) { it.copy(state = UploadState.DONE, progress = 1f) }
-        val sent =
-            try {
-                deliverSolo(send, attach)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                markPendingFailed(send.chatId, send.cid)
-                throw e
-            }
-        finishSend(send, sent, failedCount = 0)
-    }
-
-    /**
-     * Sends [attaches] as one message — or, if the server says that is more than a
-     * message may carry, as two halves and so on down.
-     *
-     * The ceiling isn't published (the official client reads a `max-attach-count`
-     * from its server config, 10 by default) and this error may also be about total
-     * size rather than count, so it is discovered here instead of assumed. Only the
-     * first message keeps the caption.
-     */
-    private suspend fun deliver(
-        send: OutgoingSend,
-        attaches: List<OutAttach>,
-        cid: Long,
-        caption: String,
-        replyToId: String? = send.replyToId,
-    ): List<Message> =
-        try {
-            listOfNotNull(client.sendMessage(send.chatId, caption, cid, replyToId, attaches))
-        } catch (e: Throwable) {
-            if (attaches.size <= 1 || !isAttachLimitError(e)) throw e
-            // Caption and reply link stay with the first message of a split.
-            val half = attaches.size / 2
-            deliver(send, attaches.take(half), cid, caption, replyToId) +
-                deliver(send, attaches.drop(half), nextCid(), caption = "", replyToId = null)
-        }
-
-    /** True if [error] is the server refusing a message for carrying too much. */
-    private fun isAttachLimitError(error: Throwable): Boolean {
-        val text = error.message ?: return false
-        return text.contains("max-size-reached", ignoreCase = true) ||
-            text.contains("attachment.max", ignoreCase = true)
-    }
-
-    /**
-     * Retires [send]'s bubble now that its message is away. Items that never
-     * uploaded are left behind as their own failed bubble (under a fresh cid, since
-     * [send]'s belongs to the message just sent) so they can still be retried.
-     */
-    private fun finishSend(
-        send: OutgoingSend,
-        sent: List<Message>,
-        failedCount: Int,
-    ) {
-        outgoing.remove(send.cid)
-        val leftovers = send.items.filterIndexed { i, _ -> send.attaches[i] == null }
-        val leftover =
-            leftovers
-                .takeIf { it.isNotEmpty() }
-                ?.let { OutgoingSend(send.chatId, nextCid(), caption = "", replyToId = null, items = it) }
-                ?.also { outgoing[it.cid] = it }
-        val leftoverBubble =
-            leftover?.let { ls ->
-                Message(
-                    id = null,
-                    cid = ls.cid,
-                    chatId = ls.chatId,
-                    senderId = _state.value.account?.userId ?: 0L,
-                    text = "",
-                    time = ls.cid,
-                    pending = ls.items.map { PendingAttach(it.content.previewModel, it.kind, UploadState.FAILED) },
-                )
-            }
-        _state.update { s ->
-            val retired = s.pendingSends.minusPending(send.chatId, send.cid)
-            s.copy(
-                pendingSends = if (leftoverBubble == null) retired else retired.plusPending(send.chatId, leftoverBubble),
-                messages =
-                    if (s.currentChat?.id == send.chatId) {
-                        // Skip any the server already pushed to us.
-                        val known = s.messages.mapNotNull { it.id }.toSet()
-                        s.messages + sent.filter { it.id !in known }
-                    } else {
-                        s.messages
-                    },
-                notice = if (failedCount > 0) "Не отправлено вложений: $failedCount" else s.notice,
-                chats = sent.fold(s.chats) { chats, m -> chats.withLastMessage(m) },
-            )
-        }
-    }
-
-    /** Marks every pending attachment of the local message [cid] as failed. */
-    private fun markPendingFailed(
-        chatId: Long,
-        cid: Long,
-    ) = mapPending(chatId, cid) { m -> m.copy(pending = m.pending.map { it.copy(state = UploadState.FAILED) }) }
-
-    /** Applies [transform] to the [index]-th pending attachment of local message [cid]. */
-    private fun updatePending(
-        chatId: Long,
-        cid: Long,
-        index: Int,
-        transform: (PendingAttach) -> PendingAttach,
-    ) = mapPending(chatId, cid) { m ->
-        if (index !in m.pending.indices) {
-            m
-        } else {
-            m.copy(pending = m.pending.mapIndexed { i, p -> if (i == index) transform(p) else p })
-        }
-    }
-
-    private fun mapPending(
-        chatId: Long,
-        cid: Long,
-        transform: (Message) -> Message,
-    ) {
-        _state.update { s ->
-            val current = s.pendingSends[chatId] ?: return@update s
-            s.copy(
-                pendingSends =
-                    s.pendingSends + (chatId to current.map { if (it.cid == cid) transform(it) else it }),
-            )
-        }
-    }
-
-    /**
-     * Entry point for media shared in from another app: show the chat picker so the
-     * user can choose a destination. Ignored if we aren't signed in yet.
      */
     fun beginShare(items: List<PickedMedia>) {
         if (items.isEmpty() || prefs.token == null) return
@@ -3372,7 +3917,7 @@ class AppViewModel(
      * For group chats, fetches display info for senders not in our contacts so their
      * name + avatar show instead of a "—" placeholder. Results are cached in state.
      */
-    private fun resolveUnknownSenders(messages: List<Message>) {
+    internal fun resolveUnknownSenders(messages: List<Message>) {
         val s = _state.value
         val chat = s.currentChat ?: return
         val myId = s.account?.userId
@@ -3408,10 +3953,10 @@ class AppViewModel(
      * the last senders of groups, for the "Имя: …" preview prefix. Their profiles are
      * cached so the list avatars resolve too.
      */
-    private fun resolveDialogTitles() {
+    internal fun resolveDialogTitles() {
         val s = _state.value
         val myId = s.account?.userId ?: return
-        val peers = s.chats.filter { it.isDialog && it.title.startsWith("Диалог ") }.map { it.id xor myId }
+        val peers = s.chats.filter { it.isDialog && it.title.startsWith("Диалог ") }.mapNotNull { it.dialogPeerId(myId) }
         val senders =
             s.chats
                 .filter { !it.isDialog && !it.isChannel }
@@ -3430,7 +3975,7 @@ class AppViewModel(
                     chats =
                         st.chats.map { c ->
                             if (c.isDialog && c.title.startsWith("Диалог ")) {
-                                byId[c.id xor myId]?.let { c.copy(title = it.name) } ?: c
+                                c.dialogPeerId(myId)?.let(byId::get)?.let { c.copy(title = it.name) } ?: c
                             } else {
                                 c
                             }
@@ -3450,7 +3995,7 @@ class AppViewModel(
         message: Message,
         file: FileAttach,
     ) {
-        if (file.fileId in _state.value.downloadingFiles) return
+        if (file.fileId in _downloadingFiles.value) return
         val msgId = message.id?.toLongOrNull() ?: return
         launchBusyless {
             _state.value.downloadedFiles[file.fileId]?.let { existing ->
@@ -3459,7 +4004,7 @@ class AppViewModel(
                 // and fetch again, rather than leaving a button that does nothing.
                 forgetDownloadedFile(file.fileId)
             }
-            _state.update { it.copy(downloadingFiles = it.downloadingFiles + (file.fileId to 0f)) }
+            _downloadingFiles.update { it + (file.fileId to 0f) }
             try {
                 val url =
                     client.getFileUrl(message.chatId, msgId, file.fileId)
@@ -3468,22 +4013,22 @@ class AppViewModel(
                 // (no toast) so it doesn't cover the very indicator it duplicates.
                 val reference =
                     downloadToDevice(url, file.name, "application/octet-stream") { fraction ->
-                        _state.update { st ->
-                            val shown = st.downloadingFiles[file.fileId] ?: 0f
+                        _downloadingFiles.update { current ->
+                            val shown = current[file.fileId] ?: 0f
                             if (fraction - shown >= PROGRESS_STEP || fraction >= 1f) {
-                                st.copy(downloadingFiles = st.downloadingFiles + (file.fileId to fraction))
+                                current + (file.fileId to fraction)
                             } else {
-                                st
+                                current
                             }
                         }
                     }
                 if (reference != null) {
                     val refs = _state.value.downloadedFiles + (file.fileId to reference)
-                    cache.saveDownloadedFiles(refs)
                     _state.update { it.copy(downloadedFiles = refs) }
+                    withContext(ioDispatcher) { cache.saveDownloadedFiles(refs) }
                 }
             } finally {
-                _state.update { it.copy(downloadingFiles = it.downloadingFiles - file.fileId) }
+                _downloadingFiles.update { it - file.fileId }
             }
         }
     }
@@ -3495,22 +4040,25 @@ class AppViewModel(
     fun toggleVoice(message: Message) {
         val voice = message.voice ?: return
         val id = message.id ?: return
-        val current = _state.value.playingVoice
+        val current = _playingVoice.value
         if (current?.messageId == id) {
             // Same bubble: pause and resume in place. Stopping here would throw the
             // position away, which is what made the pause button look like a rewind.
             if (current.paused) {
                 voicePlayer.resume()
-                _state.update { it.copy(playingVoice = current.copy(paused = false)) }
+                _playingVoice.value = current.copy(paused = false)
             } else {
                 voicePlayer.pause()
-                _state.update { it.copy(playingVoice = current.copy(paused = true)) }
+                _playingVoice.value = current.copy(paused = true)
             }
             return
         }
         voicePlayer.stop()
         // A circle and a voice clip must not play over each other.
-        _state.update { it.copy(playingVoice = PlayingVoice(messageId = id), playingVideoNote = null) }
+        _playingVoice.value = PlayingVoice(messageId = id)
+        if (_state.value.playingVideoNote != null) {
+            _state.update { it.copy(playingVideoNote = null) }
+        }
         launchBusyless {
             // Reported rather than swallowed: "no link in the reply" and "the server
             // refused" need telling apart when this goes wrong.
@@ -3523,11 +4071,12 @@ class AppViewModel(
                 val reason =
                     resolved.exceptionOrNull()?.message
                         ?: "Сервер не вернул ссылку на аудио"
-                _state.update { it.copy(playingVoice = null, error = reason) }
+                _playingVoice.update { if (it?.messageId == id) null else it }
+                _state.update { it.copy(error = reason) }
                 return@launchBusyless
             }
             // The bubble may have been stopped (or another started) while we fetched.
-            if (_state.value.playingVoice?.messageId != id) return@launchBusyless
+            if (_playingVoice.value?.messageId != id) return@launchBusyless
             voicePlayer.play(
                 url = url,
                 // The player often can't tell how long a streamed clip is; the attach can.
@@ -3535,23 +4084,21 @@ class AppViewModel(
                 onStarted = {
                     // A position of 0 (rather than null) is what tells the bubble it is
                     // playing rather than still loading.
-                    _state.update { s ->
-                        val playing = s.playingVoice
-                        if (playing?.messageId != id) s else s.copy(playingVoice = playing.copy(progress = 0f))
+                    _playingVoice.update { playing ->
+                        if (playing?.messageId != id) playing else playing.copy(progress = 0f)
                     }
                 },
                 onProgress = { fraction ->
-                    _state.update { s ->
-                        val playing = s.playingVoice
-                        if (playing?.messageId != id) {
-                            s
+                    _playingVoice.update { playing ->
+                        if (playing?.messageId != id || playing.progress == fraction) {
+                            playing
                         } else {
-                            s.copy(playingVoice = playing.copy(progress = fraction))
+                            playing.copy(progress = fraction)
                         }
                     }
                 },
                 onFinished = {
-                    _state.update { s -> if (s.playingVoice?.messageId == id) s.copy(playingVoice = null) else s }
+                    _playingVoice.update { playing -> if (playing?.messageId == id) null else playing }
                 },
             )
         }
@@ -3559,10 +4106,10 @@ class AppViewModel(
 
     /** Jumps to [fraction] (0..1) of the voice message that is loaded. */
     fun seekVoice(fraction: Float) {
-        val playing = _state.value.playingVoice ?: return
+        val playing = _playingVoice.value ?: return
         voicePlayer.seekTo(fraction)
         // Moved at once so the bar follows the finger; the next tick confirms it.
-        _state.update { it.copy(playingVoice = playing.copy(progress = fraction.coerceIn(0f, 1f))) }
+        _playingVoice.value = playing.copy(progress = fraction.coerceIn(0f, 1f))
     }
 
     /**
@@ -3602,13 +4149,13 @@ class AppViewModel(
     /** Stops voice playback, if any. */
     fun stopVoice() {
         voicePlayer.stop()
-        _state.update { it.copy(playingVoice = null) }
+        _playingVoice.value = null
     }
 
-    private fun forgetDownloadedFile(fileId: Long) {
+    internal fun forgetDownloadedFile(fileId: Long) {
         val refs = _state.value.downloadedFiles - fileId
-        cache.saveDownloadedFiles(refs)
         _state.update { it.copy(downloadedFiles = refs) }
+        viewModelScope.launch(ioDispatcher) { cache.saveDownloadedFiles(refs) }
     }
 
     /** Edits our own [msg] to [newText] (optimistically updates the bubble). */
@@ -3643,7 +4190,7 @@ class AppViewModel(
     }
 
     /** Deletes [msgs] of [chatId] in one MSG_DELETE. Optimistic; a refusal puts them back with a notice. */
-    private fun removeMessages(
+    internal fun removeMessages(
         chatId: Long,
         msgs: List<Message>,
         forAll: Boolean,
@@ -3658,7 +4205,7 @@ class AppViewModel(
         }
         launchReverting("Не удалось удалить сообщения", { client.deleteMessages(chatId, ids.toList(), forAll) }) { s ->
             s.copy(
-                messages = if (s.currentChat?.id == chatId) (s.messages + msgs).distinctBy { it.id }.sortedBy { it.time } else s.messages,
+                messages = if (s.currentChat?.id == chatId) mergeDistinctMessages(s.messages, msgs) { it.id } else s.messages,
                 chats = s.chats.map { if (it.id == chatId && row != null && it.lastMessageTime <= row.lastMessageTime) row else it },
             )
         }
@@ -3668,6 +4215,14 @@ class AppViewModel(
     fun startReply(msg: Message) = _state.update { it.copy(replyingTo = msg) }
 
     fun cancelReply() = _state.update { it.copy(replyingTo = null) }
+
+    /** Records [emoji] at the front of the MRU emoji list and persists it off-thread. */
+    fun recordEmojiUsed(emoji: String) {
+        val updated = recordRecentEmoji(_state.value.recentEmojis, emoji)
+        if (updated == _state.value.recentEmojis) return
+        _state.update { it.copy(recentEmojis = updated) }
+        viewModelScope.launch(ioDispatcher) { prefs.recentEmojis = updated }
+    }
 
     /**
      * Toggles our [emoji] reaction on [msg]: tapping the one we already chose removes
@@ -3683,6 +4238,7 @@ class AppViewModel(
         val had = msg.reactions.any { it.mine && it.emoji == emoji }
         val target = if (had) null else emoji
         val before = msg.reactions.firstOrNull { it.mine }?.emoji
+        if (target != null) recordEmojiUsed(target)
         _state.update { s ->
             s.copy(messages = s.messages.map { if (it.id == id) applyMyReaction(it, target) else it })
         }
@@ -3773,7 +4329,7 @@ class AppViewModel(
     }
 
     /** The newest message id of [chatId]: the anchor CHAT_MEDIA pages back from. */
-    private suspend fun newestMessageId(chatId: Long): String? {
+    internal suspend fun newestMessageId(chatId: Long): String? {
         val s = _state.value
         if (s.currentChat?.id == chatId) {
             s.messages
@@ -3784,7 +4340,7 @@ class AppViewModel(
         return runCatching { client.fetchHistory(chatId, fromTime = nowMillis(), count = 1) }.getOrNull()?.lastOrNull { it.id != null }?.id
     }
 
-    private fun localMessages(chatId: Long): List<Message> =
+    internal fun localMessages(chatId: Long): List<Message> =
         _state.value.let { s -> if (s.currentChat?.id == chatId) s.messages else messageCache.load(chatId) }
 
     /** The info page's «Найти»: [chat] with its in-chat search open. */
@@ -3802,7 +4358,7 @@ class AppViewModel(
     fun searchOpened() = _state.update { it.copy(searchOnOpen = false) }
 
     // Polls with a vote on its way: one request per poll at a time, so replies can't land out of order.
-    private val votingPolls = mutableSetOf<String>()
+    internal val votingPolls = mutableSetOf<String>()
 
     /** Sets our answers in [msg]'s poll to [ids] (empty retracts). Optimistic; ignored while a vote is in flight. */
     fun vote(
@@ -3943,7 +4499,7 @@ class AppViewModel(
                     s.copy(
                         messages =
                             if (before != null && s.currentChat?.id == chat.id) {
-                                (before + s.messages).distinctBy { it.id ?: it.cid ?: it.time }.sortedBy { it.time }
+                                mergeDistinctMessages(before, s.messages) { it.id ?: it.cid ?: it.time }
                             } else {
                                 s.messages
                             },
@@ -4032,7 +4588,7 @@ class AppViewModel(
     }
 
     /** Fetches the chat folders once a sync is in; a refusal keeps the built-in chips. */
-    private fun loadFolders() {
+    internal fun loadFolders() {
         viewModelScope.launch {
             val update = runCatching { client.getFolders() }.getOrNull() ?: return@launch
             _state.update {
@@ -4047,9 +4603,9 @@ class AppViewModel(
 
     // Folder writes go one at a time. For a folder with writes still to finish, what the server last
     // accepted (null: it has no such folder) and how many writes are left.
-    private val folderWrites = Mutex()
-    private val folderAccepted = mutableMapOf<String, ChatFolder?>()
-    private val folderWritesLeft = mutableMapOf<String, Int>()
+    internal val folderWrites = Mutex()
+    internal val folderAccepted = mutableMapOf<String, ChatFolder?>()
+    internal val folderWritesLeft = mutableMapOf<String, Int>()
 
     /**
      * Creates or changes [folder] (sent whole). Optimistic; a refusal says so ([failureNotice]
@@ -4141,99 +4697,18 @@ class AppViewModel(
         val order = beforeOrder.swapping(before[i].id, before[j].id)
         _state.update { it.copy(folders = moved, folderOrder = order) }
         launchReverting("Не удалось изменить порядок папок", { client.reorderFolders(order) }) { s ->
-            s.copy(folders = s.folders.sortedBy { f -> before.indexOfFirst { it.id == f.id } }, folderOrder = beforeOrder)
+            val positions = HashMap<String, Int>()
+            before.forEachIndexed { index, folder -> positions.getOrPut(folder.id) { index } }
+            s.copy(folders = s.folders.sortedBy { positions[it.id] ?: -1 }, folderOrder = beforeOrder)
         }
     }
 
-    private var shelfLoading = false
+    internal var shelfLoading = false
 
     // Sticker ids asked for, so a set opened twice (or a recomposition) asks once.
-    private val stickersAsked = mutableSetOf<Long>()
+    internal val stickersAsked = mutableSetOf<Long>()
 
     /** The sticker panel opened: its sets are loaded once a session (a failure lets the next opening retry). */
-    fun loadStickerShelf() {
-        if (_state.value.stickerShelf != null || shelfLoading) return
-        shelfLoading = true
-        viewModelScope.launch {
-            try {
-                val shelf = client.getStickerShelf()
-                _state.update { it.copy(stickerShelf = shelf) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                _state.update { it.copy(notice = e.message ?: "Не удалось загрузить стикеры") }
-            } finally {
-                shelfLoading = false
-            }
-        }
-    }
-
-    /** Fetches whichever of [ids] (the open set, or the recents) aren't known yet, in one go. */
-    fun loadStickers(ids: List<Long>) {
-        val missing = ids.filter { it !in _state.value.stickers && it !in stickersAsked }
-        if (missing.isEmpty()) return
-        stickersAsked += missing
-        viewModelScope.launch {
-            try {
-                val got = client.getStickers(missing)
-                _state.update { it.copy(stickers = it.stickers + got.associateBy { s -> s.id }) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                stickersAsked -= missing.toSet()
-                _state.update { it.copy(notice = e.message ?: "Не удалось загрузить стикеры") }
-            }
-        }
-    }
-
-    /** Sends [sticker] to the open chat (a reply, if one is set up), and puts it first among the recents. */
-    fun sendSticker(sticker: Sticker) {
-        val chat = _state.value.currentChat ?: return
-        val replyToId = _state.value.replyingTo?.id
-        _state.update { s ->
-            s.copy(
-                replyingTo = null,
-                stickerShelf = s.stickerShelf?.let { it.copy(recent = listOf(sticker.id) + (it.recent - sticker.id)) },
-            )
-        }
-        sendLone(chat.id, OutAttach.Sticker(sticker.id), replyToId)
-    }
-
-    /** Sends a message that is only [attach] (a sticker, a poll) to [chatId] and shows the server's echo. */
-    private fun sendLone(
-        chatId: Long,
-        attach: OutAttach,
-        replyToId: String? = null,
-    ) {
-        launchBusyless {
-            val sent = client.sendMessage(chatId, "", nextCid(), replyToId, listOf(attach)) ?: return@launchBusyless
-            _state.update { s ->
-                val chats = s.chats.withLastMessage(sent)
-                if (s.messages.any { it.id == sent.id } ||
-                    s.currentChat?.id != chatId
-                ) {
-                    s.copy(chats = chats)
-                } else {
-                    s.copy(messages = s.messages + sent, chats = chats)
-                }
-            }
-        }
-    }
-
-    /** Sends a new poll to the open chat: [question], 2–12 [answers], the server's [settings] bits. */
-    fun sendPoll(
-        question: String,
-        answers: List<String>,
-        settings: Int,
-    ) {
-        val chat = _state.value.currentChat ?: return
-        val title = question.trim()
-        val texts = answers.map { it.trim() }.filter { it.isNotEmpty() }
-        if (title.isEmpty() || texts.size < 2) return
-        sendLone(chat.id, OutAttach.Poll(title, texts, settings))
-    }
-
-    /** A transient message in the snackbar. */
     fun showNotice(text: String) = _state.update { it.copy(notice = text) }
 
     /** Mutes/unmutes notifications for the open chat (optimistic; persisted server-side). */
@@ -4369,7 +4844,7 @@ class AppViewModel(
      * counts as the oldest. (The folder list isn't known yet at sync time; [applyFolderPins] follows
      * once it loads.)
      */
-    private fun withLocalPins(chats: List<Chat>): List<Chat> {
+    internal fun withLocalPins(chats: List<Chat>): List<Chat> {
         val local = prefs.pinnedAt
         if (local.isEmpty()) return chats
         return chats.map { c -> local[c.id]?.let { at -> c.copy(favIndex = maxOf(c.favIndex, at, 1L)) } ?: c }
@@ -4382,7 +4857,7 @@ class AppViewModel(
      * longer names is unpinned, unless this device keeps a local pin for it. Runs whenever the
      * folders change (load, our own writes, a push from another device).
      */
-    private fun applyFolderPins() {
+    internal fun applyFolderPins() {
         _state.update { s ->
             val favorites = s.folders.firstOrNull { it.isAll }?.favorites ?: return@update s
             val local = prefs.pinnedAt
@@ -4402,9 +4877,10 @@ class AppViewModel(
         }
     }
 
-    /** Runs once a sync is in: the folders. */
-    private fun afterSync() {
+    /** Runs once a sync is in: the folders and a background spreadsheet freshness check. */
+    internal fun afterSync() {
         loadFolders()
+        refreshSpreadsheetIfStale()
     }
 
     /** Deletes the current 1:1 chat (removes it locally and returns to the list). */
@@ -4478,6 +4954,10 @@ class AppViewModel(
     fun clearNotice() = _state.update { it.copy(notice = null) }
 
     fun logout() {
+        stopVoice()
+        _downloadingFiles.value = emptyMap()
+        spreadsheetContactImportJob?.cancel()
+        spreadsheetContactImportJob = null
         prefs.clear()
         wipeLocalData()
         client.disconnect()
@@ -4499,7 +4979,7 @@ class AppViewModel(
     // --- helpers ---
 
     // Timestamps (ms) of recent findByPhone calls, oldest first, for rate limiting.
-    private val phoneLookupTimes = ArrayDeque<Long>()
+    internal val phoneLookupTimes = ArrayDeque<Long>()
 
     /**
      * Gated wrapper around [MaxApi.findByPhone]. Rapid phone lookups look like number
@@ -4508,7 +4988,8 @@ class AppViewModel(
      * is hit it returns [LookupResult.RateLimited] WITHOUT calling the server. A call
      * that does go out is spaced by [LOOKUP_MIN_SPACING_MS] (awaited via delay).
      */
-    private suspend fun lookupByPhone(phone: String): LookupResult {
+    internal suspend fun lookupByPhone(phone: String): LookupResult {
+        val target = normalizeContactPhone(phone).ifEmpty { return LookupResult.NotOnMax }
         val now = nowMillis()
         while (phoneLookupTimes.isNotEmpty() && now - phoneLookupTimes.first() > LOOKUP_LONG_WINDOW_MS) {
             phoneLookupTimes.removeFirst()
@@ -4523,12 +5004,19 @@ class AppViewModel(
         }
         // Count the request even if it fails — the server still saw it.
         phoneLookupTimes.addLast(nowMillis())
-        val found = runCatching { client.findByPhone(phone) }.getOrNull()
+        val found =
+            try {
+                client.findByPhone(target)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
         return if (found != null) LookupResult.Ok(found) else LookupResult.NotOnMax
     }
 
     /** Returns [msg] with our own reaction changed to [emoji] (or removed when null). */
-    private fun applyMyReaction(
+    internal fun applyMyReaction(
         msg: Message,
         emoji: String?,
     ): Message {
@@ -4554,7 +5042,7 @@ class AppViewModel(
         return msg.copy(reactions = list)
     }
 
-    private fun launchBusy(block: suspend () -> Unit) {
+    internal fun launchBusy(block: suspend () -> Unit) {
         _state.update { it.copy(busy = true, error = null) }
         viewModelScope.launch {
             try {
@@ -4571,7 +5059,7 @@ class AppViewModel(
      * Runs [call] for a change already shown optimistically; if the server refuses, [revert]
      * undoes it and the server's words (or [fallback]) go to the snackbar.
      */
-    private fun launchReverting(
+    internal fun launchReverting(
         fallback: String,
         call: suspend () -> Unit,
         revert: (AppState) -> AppState,
@@ -4588,7 +5076,7 @@ class AppViewModel(
     }
 
     /** Like [launchBusy] but does not toggle the global busy spinner (for sends). */
-    private fun launchBusyless(block: suspend () -> Unit) {
+    internal fun launchBusyless(block: suspend () -> Unit) {
         viewModelScope.launch {
             try {
                 block()
@@ -4665,110 +5153,10 @@ class AppViewModel(
 
         // Minimum interval between warm-start snapshot writes.
         const val CACHE_WRITE_THROTTLE_MS = 1_000L
+
+        /** Minimum age before a background reconnect or chat open silently re-syncs the Google Sheet. */
+        const val SPREADSHEET_STALE_MS = 5 * 60_000L
+
+        private val PERSON_NAME_TOKEN_REGEX = Regex("""[\p{L}-]+""")
     }
-}
-
-/** These chats with [msg] as its row's newest message (unless the row has a newer one), newest first. */
-private fun List<Chat>.withLastMessage(msg: Message): List<Chat> =
-    map { c ->
-        if (c.id != msg.chatId || msg.time < c.lastMessageTime) {
-            c
-        } else {
-            c.copy(
-                lastMessageText = msg.previewLabel().ifBlank { c.lastMessageText },
-                lastEventTime = maxOf(c.lastEventTime, msg.time),
-                lastSenderId = msg.senderId,
-                lastMessageTime = msg.time,
-            )
-        }
-    }.sortedByDescending { it.lastEventTime }
-
-/**
- * When [removed] was its row's newest message, the row falls back to the newest of [left] (that chat's loaded
- * messages), its time too when the removed one was the row's latest event.
- */
-private fun List<Chat>.withoutMessage(
-    removed: Message,
-    left: List<Message>,
-): List<Chat> =
-    map { c ->
-        if (c.id != removed.chatId || removed.time < c.lastMessageTime) {
-            c
-        } else {
-            val newest = left.lastOrNull()
-            c.copy(
-                lastMessageText = newest?.previewLabel()?.ifBlank { null },
-                lastSenderId = newest?.senderId ?: 0L,
-                lastMessageTime = newest?.time ?: 0L,
-                lastEventTime = if (newest != null && removed.time >= c.lastEventTime) newest.time else c.lastEventTime,
-            )
-        }
-    }.sortedByDescending { it.lastEventTime }
-
-/** The voice message currently playing, and how far through it is. */
-data class PlayingVoice(
-    /** Server id of the message whose bubble is playing. */
-    val messageId: String,
-    /**
-     * Position as 0..1, or null while the clip is still being fetched and started —
-     * which is what distinguishes "loading" from "playing" in the bubble.
-     */
-    val progress: Float? = null,
-    /** Held at its position rather than playing. The clip is still loaded. */
-    val paused: Boolean = false,
-)
-
-/** The round video message playing in place, and the stream it plays. */
-data class PlayingVideoNote(
-    /** Server id of the message whose circle is playing. */
-    val messageId: String,
-    /** The playable stream, or null while it is being resolved. */
-    val url: String? = null,
-)
-
-/**
- * Records [userId]'s read mark, keeping the highest — marks only move forward, and a
- * late/duplicate push must never pull a reader back.
- */
-private fun Map<Long, Long>.plusMark(
-    userId: Long,
-    mark: Long,
-): Map<Long, Long> {
-    val current = this[userId] ?: Long.MIN_VALUE
-    return if (current >= mark) this else this + (userId to mark)
-}
-
-/** Per-user merge of two read-mark maps (see [plusMark]). */
-private fun Map<Long, Long>.plusMarks(other: Map<Long, Long>): Map<Long, Long> =
-    other.entries.fold(this) { acc, (userId, mark) -> acc.plusMark(userId, mark) }
-
-/** Adds [message] to the pending-send list of [chatId]. */
-private fun Map<Long, List<Message>>.plusPending(
-    chatId: Long,
-    message: Message,
-): Map<Long, List<Message>> = this + (chatId to (this[chatId].orEmpty() + message))
-
-/** Removes the pending send with [cid] from [chatId], dropping the key when empty. */
-private fun Map<Long, List<Message>>.minusPending(
-    chatId: Long,
-    cid: Long,
-): Map<Long, List<Message>> {
-    val current = this[chatId] ?: return this
-    val remaining = current.filterNot { it.cid == cid }
-    return when {
-        remaining.size == current.size -> this
-        remaining.isEmpty() -> this - chatId
-        else -> this + (chatId to remaining)
-    }
-}
-
-/** Outcome of a rate-limited phone lookup. */
-private sealed interface LookupResult {
-    data class Ok(
-        val user: FoundUser,
-    ) : LookupResult
-
-    data object NotOnMax : LookupResult
-
-    data object RateLimited : LookupResult
 }

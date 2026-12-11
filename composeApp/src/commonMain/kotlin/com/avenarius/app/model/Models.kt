@@ -22,6 +22,8 @@ data class Account(
     val avatarUrl: String? = null,
     /** Login password (2FA) set on the account; null = not reported by the server yet. */
     val twoFaEnabled: Boolean? = null,
+    /** Public / invite profile link (`https://max.ru/…`), when reported by the server. */
+    val link: String? = null,
 )
 
 /** A name-search hit (a contact-dialog or a public chat/channel) that can be opened. */
@@ -61,6 +63,8 @@ data class UserInfo(
     val twoFaEnabled: Boolean? = null,
     /** We blocked them (contact `status` BLOCKED). */
     val blocked: Boolean = false,
+    /** Server explicitly marked them as not in our contact list (contact `status` REMOVED). */
+    val notContact: Boolean = false,
 )
 
 /** A conversation in the chat list. */
@@ -214,6 +218,21 @@ fun ChatFolder.matches(
 
 /** "Избранное": the dialog with ourselves, which the server keeps under chat id 0. */
 val Chat.isSavedMessages: Boolean get() = isDialog && id == 0L
+
+/**
+ * For a 1:1 dialog ([Chat.isDialog]), returns the peer's user ID (`id xor myId`), or `null`
+ * when this is not a dialog or [myId] is negative.
+ * When [excludeSavedMessages] is `true`, returns `null` for [isSavedMessages] (`id == 0L`).
+ */
+fun Chat.dialogPeerId(
+    myId: Long,
+    excludeSavedMessages: Boolean = false,
+): Long? =
+    if (isDialog && myId >= 0L && (!excludeSavedMessages || !isSavedMessages)) {
+        id xor myId
+    } else {
+        null
+    }
 
 /** Whether [myId] may pin messages here: any dialog, a group when admin or all may, a channel when admin. */
 fun Chat.canPinMessages(myId: Long): Boolean {
@@ -407,10 +426,24 @@ data class Poll(
     /** Answers can still be picked: open, and not yet voted unless revoting is allowed. */
     val canChoose: Boolean get() = !closed && (!voted || revote)
 
+    /** Set of answer ids selected by the signed-in user. */
+    fun myAnswerIds(): Set<Int> {
+        var result: MutableSet<Int>? = null
+        for (answer in answers) {
+            if (answer.mine) {
+                if (result == null) result = LinkedHashSet()
+                result += answer.id
+            }
+        }
+        return result ?: emptySet()
+    }
+
     /** What a tap on answer [id] votes for (empty retracts), or null when it can't change anything. */
-    fun votesAfterTapping(id: Int): Set<Int>? {
-        val mine = answers.filter { it.mine }.map { it.id }.toSet()
-        return when {
+    fun votesAfterTapping(
+        id: Int,
+        mine: Set<Int> = myAnswerIds(),
+    ): Set<Int>? =
+        when {
             closed -> null
             mine.isEmpty() -> setOf(id)
             !revote -> null
@@ -418,7 +451,6 @@ data class Poll(
             multiple -> mine + id
             else -> setOf(id)
         }
-    }
 
     /** This poll with our votes set to [ids], counts moved to match, until the server's own tally lands. */
     fun withMyVotes(ids: Set<Int>): Poll =

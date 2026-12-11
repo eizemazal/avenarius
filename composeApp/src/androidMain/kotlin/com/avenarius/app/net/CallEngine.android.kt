@@ -2,11 +2,15 @@ package com.avenarius.app.net
 
 import android.content.Context
 import android.media.AudioManager
+import com.avenarius.app.CallAudioRouter
 import com.avenarius.app.Session
 import com.avenarius.app.model.IceServer
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera2Enumerator
@@ -28,6 +32,22 @@ import org.webrtc.VideoTrack
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+internal actual val supportsGroupCalls: Boolean = true
+
+/**
+ * Adds `?transport=tcp` fallback entries for bare `turn:` URLs so restrictive Wi-Fi or
+ * roaming cellular networks can relay media over TCP when UDP TURN forwarding is blocked.
+ */
+internal fun expandIceServerUrls(urls: List<String>): List<String> =
+    buildList {
+        for (url in urls) {
+            add(url)
+            if (url.startsWith("turn:", ignoreCase = true) && !url.contains('?')) {
+                add("$url?transport=tcp")
+            }
+        }
+    }.distinct()
+
 /**
  * Android WebRTC media engine, backed by the standard Google WebRTC library
  * (io.getstream:stream-webrtc-android — BSD, not VK's binaries). Owns a single
@@ -38,11 +58,12 @@ internal class AndroidCallEngine(
     iceServers: List<IceServer>,
     private val video: Boolean,
 ) : CallEngine {
-    private val _events = MutableSharedFlow<CallEngineEvent>(extraBufferCapacity = 64)
+    private val _events = MutableSharedFlow<CallEngineEvent>(extraBufferCapacity = 128)
     override val events: SharedFlow<CallEngineEvent> = _events
 
     private val factory = sharedFactory()
     private var pc: PeerConnection? = null
+    private val iceGatheringComplete = MutableStateFlow(false)
 
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
@@ -65,10 +86,13 @@ internal class AndroidCallEngine(
             }
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+                callLog("pc iceConnectionState=$state")
                 when (state) {
+                    PeerConnection.IceConnectionState.CHECKING -> _events.tryEmit(CallEngineEvent.Checking)
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED,
                     -> _events.tryEmit(CallEngineEvent.Connected)
+                    PeerConnection.IceConnectionState.DISCONNECTED -> _events.tryEmit(CallEngineEvent.Disconnected)
                     PeerConnection.IceConnectionState.FAILED,
                     PeerConnection.IceConnectionState.CLOSED,
                     -> _events.tryEmit(CallEngineEvent.Failed)
@@ -77,7 +101,9 @@ internal class AndroidCallEngine(
             }
 
             override fun onTrack(transceiver: RtpTransceiver) {
-                (transceiver.receiver?.track() as? VideoTrack)?.let {
+                val track = transceiver.receiver?.track()
+                callLog("pc onTrack kind=${track?.kind()}")
+                (track as? VideoTrack)?.let {
                     remoteVideoTrack = it
                     _events.tryEmit(CallEngineEvent.RemoteVideo(true))
                 }
@@ -85,11 +111,16 @@ internal class AndroidCallEngine(
 
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
 
-            override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) {
+                callLog("pc signalingState=$state")
+            }
 
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
-            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+                iceGatheringComplete.value = state == PeerConnection.IceGatheringState.COMPLETE
+                callLog("pc iceGatheringState=$state")
+            }
 
             override fun onAddStream(stream: org.webrtc.MediaStream?) = Unit
 
@@ -101,46 +132,53 @@ internal class AndroidCallEngine(
         }
 
     init {
-        val rtc =
-            PeerConnection
-                .RTCConfiguration(
-                    iceServers.map { s ->
-                        val b = PeerConnection.IceServer.builder(s.urls)
-                        if (s.username != null) b.setUsername(s.username)
-                        if (s.credential != null) b.setPassword(s.credential)
-                        b.createIceServer()
-                    },
-                ).apply {
-                    sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                    continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-                    bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-                    rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-                }
-        pc = factory.createPeerConnection(rtc, observer)
+        pc = factory.createPeerConnection(rtcConfiguration(iceServers), observer)
+        if (pc == null) callLog("pc createPeerConnection returned null")
         addLocalTracks()
         setupAudioRouting()
     }
 
+    private fun rtcConfiguration(iceServers: List<IceServer>): PeerConnection.RTCConfiguration =
+        PeerConnection
+            .RTCConfiguration(
+                iceServers.map { s ->
+                    val b = PeerConnection.IceServer.builder(expandIceServerUrls(s.urls))
+                    if (s.username != null) b.setUsername(s.username)
+                    if (s.credential != null) b.setPassword(s.credential)
+                    b.createIceServer()
+                },
+            ).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                enableImplicitRollback = true
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                // Keep ICE candidate pairs alive across the full 60s outgoing ring window:
+                // the SFU sends its SDP offer + host candidates immediately while the callee
+                // is still ringing (DIALING), and WebRTC's default 15s unwritable timeout
+                // would otherwise prune all pairs and emit FAILED mid-ring.
+                iceUnwritableTimeMs = ICE_RING_UNWRITABLE_TIME_MS
+                iceUnwritableMinChecks = ICE_RING_UNWRITABLE_MIN_CHECKS
+            }
+
+    override fun updateIceServers(iceServers: List<IceServer>) {
+        check(pc?.setConfiguration(rtcConfiguration(iceServers)) == true) { "Could not configure conference ICE servers" }
+    }
+
     private val audioManager by lazy { Session.appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private var prevAudioMode = AudioManager.MODE_NORMAL
+    private var speakerEnabled: Boolean = video
 
-    /** Route call audio: voice-comm mode + speaker so the remote audio is audible. */
+    /** Route call audio: voice-comm mode + speaker for video calls or earpiece/headset for audio calls. */
     private fun setupAudioRouting() {
         runCatching {
             prevAudioMode = audioManager.mode
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
-                // isSpeakerphoneOn is deprecated on 12+; select the speaker device explicitly.
-                val speaker =
-                    audioManager.availableCommunicationDevices.firstOrNull {
-                        it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
-                    }
-                if (speaker != null) audioManager.setCommunicationDevice(speaker)
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager.isSpeakerphoneOn = true
-            }
+            applyAudioRoute(speakerEnabled)
         }
+    }
+
+    private fun applyAudioRoute(useSpeaker: Boolean) {
+        CallAudioRouter.applyCommunicationRoute(audioManager, useSpeaker)
     }
 
     private fun addLocalTracks() {
@@ -188,16 +226,27 @@ internal class AndroidCallEngine(
 
     override suspend fun createOffer(): String {
         val pc = pc ?: return ""
-        val sdp = pc.awaitSdp { obs -> pc.createOffer(obs, mediaConstraints()) }
+        val sdp = pc.awaitSdp("createOffer") { obs -> pc.createOffer(obs, offerConstraints()) }
         pc.awaitSetLocal(sdp)
+        callLog("pc createOffer+setLocal ok len=${sdp.description.length}")
         return sdp.description
     }
 
     override suspend fun createAnswer(): String {
         val pc = pc ?: return ""
-        val sdp = pc.awaitSdp { obs -> pc.createAnswer(obs, mediaConstraints()) }
+        val sdp = pc.awaitSdp("createAnswer") { obs -> pc.createAnswer(obs, MediaConstraints()) }
         pc.awaitSetLocal(sdp)
+        callLog("pc createAnswer+setLocal ok len=${sdp.description.length}")
         return sdp.description
+    }
+
+    override suspend fun createConferenceAnswer(): String {
+        val connection = checkNotNull(pc)
+        val answer = createAnswer()
+        if (connection.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
+            withTimeoutOrNull(5_000) { iceGatheringComplete.first { it } }
+        }
+        return connection.localDescription?.description ?: answer
     }
 
     // ICE candidates must NOT be added before the remote description is set — doing so
@@ -220,7 +269,11 @@ internal class AndroidCallEngine(
                 remoteDescriptionSet = true
                 ArrayList(pendingRemoteCandidates).also { pendingRemoteCandidates.clear() }
             }
-        flush.forEach { runCatching { pc.addIceCandidate(it) } }
+        callLog("pc setRemoteDescription type=$t len=${sdp.length} flushingBuffered=${flush.size}")
+        flush.forEach { ice ->
+            runCatching { pc.addIceCandidate(ice) }
+                .onFailure { err -> callLog("pc addBufferedIceCandidate failed (${err.message})") }
+        }
     }
 
     override fun addRemoteCandidate(
@@ -228,7 +281,9 @@ internal class AndroidCallEngine(
         sdpMid: String?,
         sdpMLineIndex: Int?,
     ) {
-        val ice = IceCandidate(sdpMid ?: "", sdpMLineIndex ?: 0, candidate)
+        val clean = candidate.trim().removePrefix("a=").trim()
+        if (clean.isEmpty()) return
+        val ice = IceCandidate(sdpMid ?: "", sdpMLineIndex ?: 0, clean)
         val addNow =
             synchronized(candidateLock) {
                 if (remoteDescriptionSet) {
@@ -238,7 +293,10 @@ internal class AndroidCallEngine(
                     false
                 }
             }
-        if (addNow) runCatching { pc?.addIceCandidate(ice) }
+        if (addNow) {
+            runCatching { pc?.addIceCandidate(ice) }
+                .onFailure { err -> callLog("pc addIceCandidate failed (${err.message})") }
+        }
     }
 
     override fun setMicEnabled(enabled: Boolean) {
@@ -252,15 +310,17 @@ internal class AndroidCallEngine(
         runCatching { if (enabled) startCamera() else capturer?.stopCapture() }
     }
 
+    override fun setSpeakerEnabled(enabled: Boolean) {
+        speakerEnabled = enabled
+        applyAudioRoute(enabled)
+    }
+
     override fun switchCamera() {
         capturer?.switchCamera(null)
     }
 
     override fun close() {
-        runCatching {
-            audioManager.mode = prevAudioMode
-            audioManager.isSpeakerphoneOn = false
-        }
+        runCatching { CallAudioRouter.restoreAudioRoute(audioManager, prevAudioMode) }
         runCatching { capturer?.stopCapture() }
         runCatching { capturer?.dispose() }
         runCatching { surfaceHelper?.dispose() }
@@ -272,13 +332,15 @@ internal class AndroidCallEngine(
         remoteVideoTrack = null
     }
 
-    private fun mediaConstraints() =
+    private fun offerConstraints() =
         MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", if (video) "true" else "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
         }
 
     private companion object {
+        private const val ICE_RING_UNWRITABLE_TIME_MS = 65_000
+        private const val ICE_RING_UNWRITABLE_MIN_CHECKS = 30
         private var factoryRef: PeerConnectionFactory? = null
         private val sharedEgl: EglBase by lazy { EglBase.create() }
 
@@ -307,13 +369,19 @@ internal class AndroidCallEngine(
 
 // --- SdpObserver / setter coroutine bridges ---
 
-private suspend fun PeerConnection.awaitSdp(create: (SdpObserver) -> Unit): SessionDescription =
+private suspend fun PeerConnection.awaitSdp(
+    opName: String,
+    create: (SdpObserver) -> Unit,
+): SessionDescription =
     suspendCancellableCoroutine { cont ->
         create(
             object : SdpObserver {
                 override fun onCreateSuccess(desc: SessionDescription) = cont.resume(desc)
 
-                override fun onCreateFailure(error: String?) = cont.resumeWithException(IllegalStateException(error))
+                override fun onCreateFailure(error: String?) {
+                    callLog("pc $opName failed: $error")
+                    cont.resumeWithException(IllegalStateException("$opName failed: $error"))
+                }
 
                 override fun onSetSuccess() = Unit
 
@@ -324,28 +392,31 @@ private suspend fun PeerConnection.awaitSdp(create: (SdpObserver) -> Unit): Sess
 
 private suspend fun PeerConnection.awaitSetLocal(desc: SessionDescription) =
     suspendCancellableCoroutine { cont ->
-        setLocalDescription(setObserver(cont), desc)
+        setLocalDescription(setObserver("setLocalDescription(${desc.type})", cont), desc)
     }
 
 private suspend fun PeerConnection.awaitSetRemote(desc: SessionDescription) =
     suspendCancellableCoroutine { cont ->
-        setRemoteDescription(setObserver(cont), desc)
+        setRemoteDescription(setObserver("setRemoteDescription(${desc.type})", cont), desc)
     }
 
-private fun setObserver(cont: kotlinx.coroutines.CancellableContinuation<Unit>) =
-    object : SdpObserver {
-        override fun onCreateSuccess(desc: SessionDescription?) = Unit
+private fun setObserver(
+    opName: String,
+    cont: kotlinx.coroutines.CancellableContinuation<Unit>,
+) = object : SdpObserver {
+    override fun onCreateSuccess(desc: SessionDescription?) = Unit
 
-        override fun onCreateFailure(error: String?) = Unit
+    override fun onCreateFailure(error: String?) = Unit
 
-        override fun onSetSuccess() {
-            if (cont.isActive) cont.resume(Unit)
-        }
-
-        override fun onSetFailure(error: String?) {
-            if (cont.isActive) cont.resumeWithException(IllegalStateException(error))
-        }
+    override fun onSetSuccess() {
+        if (cont.isActive) cont.resume(Unit)
     }
+
+    override fun onSetFailure(error: String?) {
+        callLog("pc $opName failed: $error")
+        if (cont.isActive) cont.resumeWithException(IllegalStateException("$opName failed: $error"))
+    }
+}
 
 @Suppress("unused")
 private fun MediaStreamTrack.isVideoKind() = kind() == MediaStreamTrack.VIDEO_TRACK_KIND
