@@ -394,7 +394,13 @@ class AppViewModel(
      */
     fun openLink(url: String): Boolean {
         when (val link = parseMaxLink(url) ?: return false) {
-            is MaxLink.JoinCall -> _state.update { it.copy(notice = "Групповые звонки по ссылке пока не поддерживаются") }
+            is MaxLink.JoinCall -> {
+                if (groupCallsAvailable) {
+                    startGroupCall(link)
+                } else {
+                    _state.update { it.copy(openExternally = link.url) }
+                }
+            }
             is MaxLink.Invite -> openInvite(link)
         }
         return true
@@ -423,6 +429,21 @@ class AppViewModel(
     }
 
     fun acceptCall() = callSession.accept()
+
+    fun startGroupCall(invite: MaxLink.JoinCall? = null) {
+        val reason =
+            when {
+                _state.value.demoMode -> "Звонки недоступны в демо-режиме"
+                !groupCallsAvailable -> "Групповые звонки доступны на Android"
+                callSession.state.value != null -> "Сначала завершите текущий звонок"
+                else -> null
+            }
+        if (reason != null) {
+            showNotice(reason)
+        } else {
+            callSession.enterGroupCall(invite)
+        }
+    }
 
     fun declineCall() = callSession.decline()
 
@@ -923,13 +944,6 @@ class AppViewModel(
                         pendingSends = prunedPending,
                         chats = updated,
                     )
-                }
-                // We're looking at this chat -> immediately mark the new message read.
-                // The mark is the message's own (server) time: "now" would also mark
-                // anything that arrived after it as read.
-                val mid = msg.id
-                if (isOpen && mid != null) {
-                    runCatching { client.markRead(msg.chatId, mid, msg.time) }
                 }
                 if (isOpen && !fromMe) resolveUnknownSenders(listOf(msg))
             }
@@ -1507,6 +1521,9 @@ class AppViewModel(
         if (chat != null) openChat(chat) else pendingOpenChatId = id // open once chats load
     }
 
+    private var openChatRequest = 0L
+    private val markReadMutex = Mutex()
+
     fun openChat(
         chat: Chat,
         /** A message to load history back to and scroll to (a search hit). */
@@ -1522,6 +1539,8 @@ class AppViewModel(
                 messages = emptyList(),
                 draft = drafts[chat.id] ?: "",
                 openUnreadCount = chat.unreadCount,
+                firstUnreadMessageId = null,
+                openHistoryLoaded = false,
                 loadingOlder = false,
                 noMoreOlder = false,
                 chatSearchHits = emptyList(),
@@ -1561,8 +1580,22 @@ class AppViewModel(
                     runCatching { client.markRead(chat.id, lastId, last.time) }
                 }
             }
+            val myId = _state.value.account?.userId
+            val history = fetchHistoryForOpenChat(chat, myId, request) ?: return@launchBusy
+            val firstUnread =
+                if (chat.unreadCount > 0) {
+                    history.asReversed().asSequence().filter { it.senderId != myId }.take(chat.unreadCount).lastOrNull()
+                } else {
+                    null
+                }
             _state.update { s ->
-                s.copy(chats = s.chats.map { if (it.id == chat.id) it.copy(unreadCount = 0) else it })
+                if (request != openChatRequest || s.currentChat?.id != chat.id) return@update s
+                val incomingWhileLoading = s.messages.filter { it.time > (history.lastOrNull()?.time ?: Long.MIN_VALUE) }
+                s.copy(
+                    messages = mergeDistinctMessages(history, incomingWhileLoading) { it.id ?: it.cid ?: it.time },
+                    firstUnreadMessageId = firstUnread?.id,
+                    openHistoryLoaded = true,
+                )
             }
             if (jumpTo != null && _state.value.currentChat?.id == chat.id) {
                 // Flagged, so a scroll to the top can't fetch the same page alongside it.
@@ -1575,6 +1608,73 @@ class AppViewModel(
                 _state.update { if (it.currentChat?.id == chat.id) it.copy(jumpTo = jumpTo.id) else it }
             }
         }
+    }
+
+    private suspend fun fetchHistoryForOpenChat(
+        chat: Chat,
+        myId: Long?,
+        request: Long,
+    ): List<Message>? {
+        var fromTime = nowMillis()
+        var unreadRemaining = chat.unreadCount
+        val pages = ArrayDeque<List<Message>>()
+        do {
+            val page = client.fetchHistory(chat.id, fromTime, count = 50).filter { it.time <= fromTime }
+            if (request != openChatRequest || _state.value.currentChat?.id != chat.id) return null
+            val oldest = page.firstOrNull() ?: break
+            pages.addFirst(page)
+            unreadRemaining -= page.count { it.senderId != myId }
+            if (oldest.time == Long.MIN_VALUE) break
+            fromTime = oldest.time - 1
+        } while (unreadRemaining > 0)
+        return withReadMarks(pages.flatten(), chat)
+    }
+
+    internal fun markChatReadAtEnd(
+        chatId: Long,
+        messageId: String,
+    ) {
+        val request = openChatRequest
+        viewModelScope.launch {
+            markReadMutex.withLock {
+                val s = _state.value
+                if (request != openChatRequest || s.screen != Screen.CHAT || s.currentChat?.id != chatId || !s.openHistoryLoaded) {
+                    return@withLock
+                }
+                val last = s.messages.lastOrNull() ?: return@withLock
+                if (last.id != messageId || s.chats.none { it.id == chatId && it.unreadCount > 0 }) return@withLock
+                try {
+                    client.markRead(chatId, messageId, last.time)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@withLock
+                }
+                _state.update { current ->
+                    if (current.account?.userId == s.account?.userId) current.withOwnReadMark(chatId, last.time) else current
+                }
+            }
+        }
+    }
+
+    private fun AppState.withOwnReadMark(
+        chatId: Long,
+        mark: Long,
+    ): AppState {
+        val updated = chats.mapIfAnyChanged { chat ->
+            if (chat.id != chatId || chat.unreadCount == 0) return@mapIfAnyChanged chat
+            val remaining =
+                when {
+                    chat.lastMessageTime <= mark -> 0
+                    currentChat?.id == chatId && openHistoryLoaded -> {
+                        val myId = account?.userId
+                        messages.count { it.senderId != myId && it.time > mark }.coerceAtMost(chat.unreadCount)
+                    }
+                    else -> chat.unreadCount
+                }
+            if (remaining == chat.unreadCount) chat else chat.copy(unreadCount = remaining)
+        }
+        return if (updated === chats) this else copy(chats = updated)
     }
 
     /** Opens "Избранное" (notes to self), creating the row if the chat was never used. */

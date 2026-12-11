@@ -200,6 +200,9 @@ class MaxClient(
         // ----- Calls (voice/video). See model/Call.kt and the "max-calls-feasibility" note. -----
         // VIDEO_CHAT_START_ACTIVE: place a 1:1 call; reply carries the SFU endpoints + ICE creds.
         private const val OP_VIDEO_CHAT_START_ACTIVE = 78
+        private const val OP_VIDEO_CHAT_START = 76
+        private const val OP_VIDEO_CHAT_CREATE_JOIN_LINK = 84
+        private const val OP_VIDEO_CHAT_JOIN = 166
         const val OP_NOTIF_CALL_START = 137 // server push: an inbound call is ringing
         private const val OP_VIDEO_CHAT_HANGUP = 167 // end/decline a call on the Max socket
     }
@@ -604,6 +607,48 @@ class MaxClient(
         isVideo: Boolean,
     ): CallSetup = videoChatStartActive(conversationId, listOf(peerId), isVideo)
 
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun createGroupCall(): MaxLink.JoinCall {
+        val conversationId = Uuid.random().toString()
+        val response =
+            requestChecked(
+                OP_VIDEO_CHAT_START,
+                buildJsonObject { put("conversationId", conversationId) },
+                "Не удалось создать групповой звонок",
+            )
+        val id = (response["conversationId"] as? JsonPrimitive)?.contentOrNullSafe() ?: conversationId
+        val invite = (response["joinLink"] as? JsonPrimitive)?.contentOrNullSafe()?.let(::parseGroupCallInvite)
+        if (invite != null) return invite
+        val link =
+            requestChecked(
+                OP_VIDEO_CHAT_CREATE_JOIN_LINK,
+                buildJsonObject { put("conversationId", id) },
+                "Не удалось получить ссылку на звонок",
+            )
+        return (link["joinLink"] as? JsonPrimitive)?.contentOrNullSafe()?.let(::parseGroupCallInvite)
+            ?: error("Сервер не вернул ссылку на звонок")
+    }
+
+    override suspend fun joinGroupCall(invite: MaxLink.JoinCall): CallSetup {
+        val response =
+            requestChecked(
+                OP_VIDEO_CHAT_JOIN,
+                buildJsonObject {
+                    put("joinLink", invite.id)
+                    put("internalParams", callInternalParams(conference = true))
+                    put("isVideo", false)
+                },
+                "Не удалось войти в групповой звонок",
+            )
+        val id = (response["conversationId"] as? JsonPrimitive)?.contentOrNullSafe().orEmpty()
+        val setup =
+            sequenceOf("internalParams", "internalCallerParams")
+                .mapNotNull { (response[it] as? JsonPrimitive)?.contentOrNullSafe() }
+                .map { parseInternalCallerParams(id, it) }
+                .firstOrNull { it.wsEndpoint.isNotBlank() }
+        return setup?.takeIf { it.conversationId.isNotBlank() } ?: error("Сервер не вернул параметры звонка")
+    }
+
     override suspend fun hangupCall(
         conversationId: String,
         reason: String,
@@ -815,7 +860,7 @@ class MaxClient(
     }
 
     /** The calls-SDK descriptor the official client attaches to every call command. */
-    private fun callInternalParams(): String =
+    private fun callInternalParams(conference: Boolean = false): String =
         buildJsonObject {
             put("platform", "ANDROID")
             put("sdkVersion", CALLS_SDK_VERSION)
@@ -825,6 +870,10 @@ class MaxClient(
             put("onlyAdminCanRecord", false)
             put("waitForAdmin", false)
             put("capabilities", CALLS_CAPABILITIES)
+            if (conference) {
+                put("isWaitForAdminEnabled", false)
+                put("hexCapability", CALLS_CAPABILITIES)
+            }
         }.toString()
 
     /** Parses the VIDEO_CHAT_START_ACTIVE reply (its `internalCallerParams` JSON string). */

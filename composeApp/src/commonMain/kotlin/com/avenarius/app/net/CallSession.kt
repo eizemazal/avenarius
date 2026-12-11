@@ -8,6 +8,7 @@ import com.avenarius.app.model.CallState
 import com.avenarius.app.model.CallStatus
 import com.avenarius.app.model.IceServer
 import com.avenarius.app.model.IncomingCall
+import com.avenarius.app.model.MaxLink
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -789,6 +790,7 @@ class CallSession(
     }
 
     private companion object {
+        val CONFERENCE_SSRC = Regex("(?m)^a=ssrc:(\\d+)")
         const val RING_TIMEOUT_MS = 60_000L
         const val OFFER_GLARE_DELAY_MS = 650L
         const val SIGNALING_HANGUP_TIMEOUT_MS = 1_000L

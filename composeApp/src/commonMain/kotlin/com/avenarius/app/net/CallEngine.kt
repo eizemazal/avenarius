@@ -27,6 +27,10 @@ interface CallEngine {
     /** Creates the local SDP answer (only valid after a remote offer was set). */
     suspend fun createAnswer(): String
 
+    suspend fun createConferenceAnswer(): String = createAnswer()
+
+    fun updateIceServers(iceServers: List<IceServer>) {}
+
     /** Adds a remote trickle ICE candidate. */
     fun addRemoteCandidate(
         candidate: String,
@@ -80,3 +84,5 @@ expect fun createCallEngine(
     iceServers: List<IceServer>,
     video: Boolean,
 ): CallEngine
+
+internal expect val supportsGroupCalls: Boolean

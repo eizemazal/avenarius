@@ -4,6 +4,8 @@ import com.avenarius.app.model.IceServer
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 
+internal actual val supportsGroupCalls: Boolean = false
+
 /**
  * Desktop has no WebRTC media stack — calls are Android-only. This no-op engine lets
  * commonMain compile and keeps desktop calls inert (any call attempt simply does nothing).

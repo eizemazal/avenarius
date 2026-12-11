@@ -891,13 +891,13 @@ class AppViewModelTest : BaseAppViewModelTest() {
     }
 
     @Test
-    fun groupCallLinksAreNotSupportedYet() {
+    fun groupCallLinkOpensExternallyWithoutNativeMedia() {
         val vm = loggedIn()
 
         val handled = vm.openLink("https://max.ru/joincall/abc")
 
-        assertTrue(handled, "a call link is still ours to handle, not the browser's")
-        assertEquals("Групповые звонки по ссылке пока не поддерживаются", vm.state.value.notice)
+        assertTrue(handled)
+        assertEquals("https://max.ru/joincall/abc", vm.state.value.openExternally)
     }
 
     @Test

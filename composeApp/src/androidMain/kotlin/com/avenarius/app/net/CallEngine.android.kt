@@ -6,8 +6,11 @@ import com.avenarius.app.CallAudioRouter
 import com.avenarius.app.Session
 import com.avenarius.app.model.IceServer
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera2Enumerator
@@ -28,6 +31,22 @@ import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+internal actual val supportsGroupCalls: Boolean = true
+
+/**
+ * Adds `?transport=tcp` fallback entries for bare `turn:` URLs so restrictive Wi-Fi or
+ * roaming cellular networks can relay media over TCP when UDP TURN forwarding is blocked.
+ */
+internal fun expandIceServerUrls(urls: List<String>): List<String> =
+    buildList {
+        for (url in urls) {
+            add(url)
+            if (url.startsWith("turn:", ignoreCase = true) && !url.contains('?')) {
+                add("$url?transport=tcp")
+            }
+        }
+    }.distinct()
 
 /**
  * Adds `?transport=tcp` fallback entries for bare `turn:` URLs so restrictive Wi-Fi or
@@ -58,6 +77,7 @@ internal class AndroidCallEngine(
 
     private val factory = sharedFactory()
     private var pc: PeerConnection? = null
+    private val iceGatheringComplete = MutableStateFlow(false)
 
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
@@ -153,6 +173,33 @@ internal class AndroidCallEngine(
         setupAudioRouting()
     }
 
+    private fun rtcConfiguration(iceServers: List<IceServer>): PeerConnection.RTCConfiguration =
+        PeerConnection
+            .RTCConfiguration(
+                iceServers.map { s ->
+                    val b = PeerConnection.IceServer.builder(expandIceServerUrls(s.urls))
+                    if (s.username != null) b.setUsername(s.username)
+                    if (s.credential != null) b.setPassword(s.credential)
+                    b.createIceServer()
+                },
+            ).apply {
+                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+                enableImplicitRollback = true
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
+                // Keep ICE candidate pairs alive across the full 60s outgoing ring window:
+                // the SFU sends its SDP offer + host candidates immediately while the callee
+                // is still ringing (DIALING), and WebRTC's default 15s unwritable timeout
+                // would otherwise prune all pairs and emit FAILED mid-ring.
+                iceUnwritableTimeMs = ICE_RING_UNWRITABLE_TIME_MS
+                iceUnwritableMinChecks = ICE_RING_UNWRITABLE_MIN_CHECKS
+            }
+
+    override fun updateIceServers(iceServers: List<IceServer>) {
+        check(pc?.setConfiguration(rtcConfiguration(iceServers)) == true) { "Could not configure conference ICE servers" }
+    }
+
     private val audioManager by lazy { Session.appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private var prevAudioMode = AudioManager.MODE_NORMAL
     private var speakerEnabled: Boolean = video
@@ -226,6 +273,15 @@ internal class AndroidCallEngine(
         pc.awaitSetLocal(sdp)
         callLog("pc createAnswer+setLocal ok len=${sdp.description.length}")
         return sdp.description
+    }
+
+    override suspend fun createConferenceAnswer(): String {
+        val connection = checkNotNull(pc)
+        val answer = createAnswer()
+        if (connection.iceGatheringState() != PeerConnection.IceGatheringState.COMPLETE) {
+            withTimeoutOrNull(5_000) { iceGatheringComplete.first { it } }
+        }
+        return connection.localDescription?.description ?: answer
     }
 
     // ICE candidates must NOT be added before the remote description is set — doing so

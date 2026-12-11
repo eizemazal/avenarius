@@ -116,4 +116,6 @@ data class CallState(
     val connectedAtMs: Long? = null,
     /** A short reason shown when the call ends (e.g. "No network", "Declined"). */
     val endReason: String? = null,
+    val isGroup: Boolean = false,
+    val inviteUrl: String? = null,
 )

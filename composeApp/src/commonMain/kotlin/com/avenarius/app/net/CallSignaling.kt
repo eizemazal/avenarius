@@ -190,6 +190,7 @@ class CallSignaling(
         /** The call ended on the SFU side. */
         data class Hungup(
             val reason: String?,
+            val participantId: Long = 0,
         ) : SignalingEvent
 
         /** Any other notification, exposed raw for diagnostics. */
