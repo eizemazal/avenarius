@@ -20,6 +20,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -846,7 +847,7 @@ class CallSessionAndSignalingTest {
             var failStartCall = false
             val fakeApi =
                 object : MaxApi by DemoMaxApi() {
-                    override val incomingCalls = MutableSharedFlow<IncomingCall>(replay = 1, extraBufferCapacity = 4)
+                    override val incomingCalls = MutableSharedFlow<IncomingCall>()
 
                     override suspend fun startCall(
                         peerId: Long,
@@ -981,6 +982,7 @@ class CallSessionAndSignalingTest {
             session.clear()
 
             // 5) Incoming call ring timeout
+            fakeApi.incomingCalls.subscriptionCount.first { it > 0 }
             fakeApi.incomingCalls.emit(IncomingCall("inc-timeout", 3L, 4L, CallKind.AUDIO))
             awaitCondition { session.state.value?.status == CallStatus.ENDED }
             assertEquals("Пропущенный звонок", session.state.value?.endReason)
@@ -1104,7 +1106,7 @@ class CallSessionAndSignalingTest {
             fastTimeoutSession.placeCall(2L, 3L, false)
             awaitCondition { fastTimeoutSession.state.value?.status == CallStatus.ENDED }
             assertEquals("Нет ответа", fastTimeoutSession.state.value?.endReason)
-            awaitCondition { hangupsOnApi.any { it.second == "MISSED" } }
+            awaitCondition { hangupsOnApi.any { it.first == sampleSetup.conversationId && it.second == "MISSED" } }
             fastTimeoutSession.clear()
         }
 }
