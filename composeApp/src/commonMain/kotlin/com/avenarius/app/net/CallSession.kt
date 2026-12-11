@@ -8,7 +8,6 @@ import com.avenarius.app.model.CallState
 import com.avenarius.app.model.CallStatus
 import com.avenarius.app.model.IceServer
 import com.avenarius.app.model.IncomingCall
-import com.avenarius.app.model.MaxLink
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler

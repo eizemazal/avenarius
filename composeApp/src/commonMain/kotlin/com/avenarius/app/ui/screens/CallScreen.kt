@@ -40,7 +40,6 @@ import com.avenarius.app.ui.AppIcons
 import com.avenarius.app.ui.CallVideoRenderer
 import com.avenarius.app.ui.components.Avatar
 import com.avenarius.app.ui.nowMillis
-import com.avenarius.app.ui.shareText
 import com.avenarius.app.ui.theme.Radius
 import com.avenarius.app.ui.theme.Spacing
 import com.avenarius.app.util.formatElapsedDuration

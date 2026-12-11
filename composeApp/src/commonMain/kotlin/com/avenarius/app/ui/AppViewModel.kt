@@ -1584,7 +1584,12 @@ class AppViewModel(
             val history = fetchHistoryForOpenChat(chat, myId, request) ?: return@launchBusy
             val firstUnread =
                 if (chat.unreadCount > 0) {
-                    history.asReversed().asSequence().filter { it.senderId != myId }.take(chat.unreadCount).lastOrNull()
+                    history
+                        .asReversed()
+                        .asSequence()
+                        .filter { it.senderId != myId }
+                        .take(chat.unreadCount)
+                        .lastOrNull()
                 } else {
                     null
                 }
@@ -1661,19 +1666,20 @@ class AppViewModel(
         chatId: Long,
         mark: Long,
     ): AppState {
-        val updated = chats.mapIfAnyChanged { chat ->
-            if (chat.id != chatId || chat.unreadCount == 0) return@mapIfAnyChanged chat
-            val remaining =
-                when {
-                    chat.lastMessageTime <= mark -> 0
-                    currentChat?.id == chatId && openHistoryLoaded -> {
-                        val myId = account?.userId
-                        messages.count { it.senderId != myId && it.time > mark }.coerceAtMost(chat.unreadCount)
+        val updated =
+            chats.mapIfAnyChanged { chat ->
+                if (chat.id != chatId || chat.unreadCount == 0) return@mapIfAnyChanged chat
+                val remaining =
+                    when {
+                        chat.lastMessageTime <= mark -> 0
+                        currentChat?.id == chatId && openHistoryLoaded -> {
+                            val myId = account?.userId
+                            messages.count { it.senderId != myId && it.time > mark }.coerceAtMost(chat.unreadCount)
+                        }
+                        else -> chat.unreadCount
                     }
-                    else -> chat.unreadCount
-                }
-            if (remaining == chat.unreadCount) chat else chat.copy(unreadCount = remaining)
-        }
+                if (remaining == chat.unreadCount) chat else chat.copy(unreadCount = remaining)
+            }
         return if (updated === chats) this else copy(chats = updated)
     }
 

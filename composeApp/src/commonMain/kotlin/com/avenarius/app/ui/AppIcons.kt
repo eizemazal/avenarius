@@ -78,7 +78,6 @@ import com.avenarius.app.resources.reply
 import com.avenarius.app.resources.schedule
 import com.avenarius.app.resources.search
 import com.avenarius.app.resources.send
-import com.avenarius.app.resources.sentiment_satisfied
 import com.avenarius.app.resources.settings
 import com.avenarius.app.resources.settings_filled
 import com.avenarius.app.resources.share
